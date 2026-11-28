@@ -91,7 +91,8 @@ define_table!(
         partition_store_byte_offset: DataType::UInt64,
 
         /// Partition features that the partition's latest snapshot has. Empty if the partition
-        /// has no snapshot, or its latest snapshot doesn't record them. Query membership with
+        /// has no snapshot, or its latest snapshot doesn't record them. NULL if the node has no
+        /// snapshot repository. Query membership with
         /// `array_has(latest_snapshot_features, 'journal_v1_retired')`.
         latest_snapshot_features: Utf8List,
     )

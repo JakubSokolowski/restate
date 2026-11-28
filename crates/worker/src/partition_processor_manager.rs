@@ -972,14 +972,16 @@ where
                     latest_snapshot.and_then(|s| s.archived_log_byte_offset);
                 status.last_archived_byte_offsets_base_lsn =
                     latest_snapshot.and_then(|s| s.archived_byte_offsets_base_lsn);
-                status.latest_snapshot_features = latest_snapshot
-                    .and_then(|s| s.latest_snapshot_compatibility.as_ref())
-                    .map(|c| {
-                        PersistedFeatures::from_enabled_names(
-                            c.partition_features.iter().map(ReString::as_str),
-                        )
-                    })
-                    .unwrap_or_default();
+                status.latest_snapshot_features = self.snapshot_repository.as_ref().map(|_| {
+                    latest_snapshot
+                        .and_then(|s| s.latest_snapshot_compatibility.as_ref())
+                        .map(|c| {
+                            PersistedFeatures::from_enabled_names(
+                                c.partition_features.iter().map(ReString::as_str),
+                            )
+                        })
+                        .unwrap_or_default()
+                });
 
                 let current_tail_lsn = self.target_tail_lsns.get(partition_id).cloned();
                 let target_tail_lsn = if current_tail_lsn > status.target_tail_lsn {

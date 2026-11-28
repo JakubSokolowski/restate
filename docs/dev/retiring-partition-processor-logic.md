@@ -45,7 +45,8 @@ position.
 3. **Release N+2 requires the feature and deletes the logic.** A partition that reaches N+2
    without the feature stays blocked until a snapshot has it, which takes running N+1 again.
    Its release notes tell operators to run `restatectl snapshots check-features <name>` before
-   upgrading, which checks that the latest snapshot of every partition has the feature.
+   upgrading, which checks that the latest snapshot of every partition has the feature. It skips
+   partitions whose nodes have no snapshot repository, since they aren't restored from snapshots.
 
 ## Checklist for a new retirement
 

@@ -9,9 +9,11 @@ partition's latest snapshot, and check them before an upgrade:
 
 - `restatectl snapshots check-features <FEATURE>...` checks that the latest snapshot of every
   partition has the given features. It lists the partitions whose latest snapshot lacks one of
-  them, or that no worker node reports, and fails if there are any.
+  them, or that no worker node reports, and fails if there are any. It skips partitions whose
+  worker nodes have no snapshot repository configured, since they aren't restored from snapshots.
 - The `latest_snapshot_features` column of `partition_state` lists the features of the
-  partition's latest snapshot, as each replica reports it.
+  partition's latest snapshot, as each replica reports it. It is NULL for replicas on nodes
+  without a snapshot repository.
 
 ```sql
 SELECT partition_id, plain_node_id, latest_snapshot_features
@@ -24,5 +26,5 @@ WHERE NOT array_has(latest_snapshot_features, 'journal_v1_retired')
 A release that requires a partition feature restores a partition that lacks it from its latest
 snapshot with the feature. Its release notes name the features to check before upgrading to it.
 
-The features are empty for partitions without a snapshot repository or snapshot, and for snapshots
-taken by servers older than v1.8.2. Create new snapshots with `restatectl snapshots create`.
+The features are empty for partitions without a snapshot, and for snapshots taken by servers older
+than v1.8.2. Create new snapshots with `restatectl snapshots create`.

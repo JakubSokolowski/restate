@@ -79,7 +79,8 @@ define_schema! {
             partition_store_byte_offset: Option<u64> => DataType::UInt64,
             /// Partition features that the partition's latest snapshot has; empty if
             /// it has no snapshot or its latest snapshot doesn't record them, NULL
-            /// unless reported. Query membership with
+            /// unless reported or if the node has no snapshot repository. Query
+            /// membership with
             /// `array_has(latest_snapshot_features, 'journal_v1_retired')`.
             latest_snapshot_features: Option<Vec<ReString>> => Utf8List,
             /// Whether the row is a report: `reported` (the worker's own report),

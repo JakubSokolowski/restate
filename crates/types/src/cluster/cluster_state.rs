@@ -249,16 +249,17 @@ pub struct PartitionProcessorStatus {
     pub last_archived_byte_offsets_base_lsn: Option<Lsn>,
     /// The partition features that the partition's latest snapshot has, as its manifest records
     /// them, apart from the ones this server doesn't know. Empty if the partition has no snapshot,
-    /// or its latest snapshot was taken by a server that doesn't record them.
+    /// or its latest snapshot was taken by a server that doesn't record them. `None` if the node
+    /// has no snapshot repository, or runs a version older than v1.8.2.
     ///
     /// Sending [`PersistedFeatures`] instead of the names that the manifest records is a deliberate
     /// choice: it keeps the status compact, at the cost of losing the features that the sending
     /// or the receiving server doesn't know.
     ///
     /// Since v1.8.2
-    #[into_prost(map = "enabled_features_to_proto", map_by_ref)]
+    #[into_prost(map = "partition_features_to_proto", map_by_ref)]
     #[bilrost(25)]
-    pub latest_snapshot_features: PersistedFeatures,
+    pub latest_snapshot_features: Option<PersistedFeatures>,
 }
 
 impl PartitionProcessorStatus {
@@ -300,6 +301,14 @@ fn enabled_features_to_proto(f: &PersistedFeatures) -> Vec<String> {
     f.enabled_names().map(String::from).collect()
 }
 
+fn partition_features_to_proto(
+    f: &PersistedFeatures,
+) -> crate::protobuf::cluster::PartitionFeatures {
+    crate::protobuf::cluster::PartitionFeatures {
+        names: enabled_features_to_proto(f),
+    }
+}
+
 fn enabled_storage_features_to_proto(i: ReString) -> String {
     i.to_string()
 }
@@ -329,7 +338,7 @@ impl Default for PartitionProcessorStatus {
             partition_store_byte_offset: None,
             last_archived_log_byte_offset: None,
             last_archived_byte_offsets_base_lsn: None,
-            latest_snapshot_features: PersistedFeatures::default(),
+            latest_snapshot_features: None,
         }
     }
 }

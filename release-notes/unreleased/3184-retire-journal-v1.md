@@ -60,7 +60,8 @@ restatectl snapshots check-features journal_v1_retired
 ```
 
 For a partition that the check lists, create a snapshot with `restatectl snapshots create` once the
-partition has retired journal v1, then run the check again.
+partition has retired journal v1, then run the check again. If your cluster has no snapshot
+repository configured, the check has nothing to check and passes.
 
 ### Related Issues
 

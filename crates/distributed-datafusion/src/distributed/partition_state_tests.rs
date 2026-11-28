@@ -51,7 +51,13 @@ fn manager(state: Option<&[u16]>) -> ProcessorsManagerHandle {
     let state: Option<BTreeMap<_, _>> = state.map(|partitions| {
         partitions
             .iter()
-            .map(|p| (PartitionId::from(*p), PartitionProcessorStatus::default()))
+            .map(|p| {
+                let status = PartitionProcessorStatus {
+                    latest_snapshot_features: Some(Default::default()),
+                    ..Default::default()
+                };
+                (PartitionId::from(*p), status)
+            })
             .collect()
     });
     let (commands, mut receiver) = tokio::sync::mpsc::channel(4);

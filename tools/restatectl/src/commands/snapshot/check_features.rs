@@ -25,13 +25,15 @@ use restate_types::partitions::PartitionFeatureChange;
 use crate::connection::ConnectionInfo;
 use crate::observe::sql::read_rows;
 
-const QUERY: &str = "SELECT partition_id, latest_snapshot_features FROM partition_state";
+/// The replicas' reports; `gen_node_id` is NULL in the rows of replicas that didn't report.
+const QUERY: &str = "SELECT partition_id, latest_snapshot_features FROM partition_state \
+    WHERE gen_node_id IS NOT NULL";
 
 /// What a replica reports about its partition's latest snapshot (`partition_state` table).
 #[derive(Deserialize)]
 struct SnapshotFeaturesRow {
     partition_id: u32,
-    /// NULL for a replica that didn't report.
+    /// NULL if the replica's node has no snapshot repository.
     latest_snapshot_features: Option<Vec<String>>,
 }
 
@@ -43,7 +45,9 @@ struct SnapshotFeaturesRow {
     feature restores a partition that lacks it from its latest snapshot with the feature, so \
     every partition needs such a snapshot before upgrading to that release. The release notes \
     name the features to check. Fails if a partition's latest snapshot lacks one of them, or if \
-    no worker node reports the partition. Create snapshots with `restatectl snapshots create`."
+    no worker node reports the partition. Create snapshots with `restatectl snapshots create`. \
+    Skips partitions whose worker nodes have no snapshot repository configured, since they \
+    aren't restored from snapshots."
 )]
 pub struct CheckFeaturesOpts {
     /// Names of the partition features to check for, e.g. "journal_v1_retired"
@@ -90,53 +94,77 @@ async fn check_features(
         );
     }
 
-    // What the replicas of each partition report about its latest snapshot.
-    let mut reports: BTreeMap<u32, Vec<Vec<String>>> = partition_table
+    // What the replicas of each partition report about its latest snapshot, `None` for replicas
+    // without a snapshot repository.
+    let mut reports: BTreeMap<u32, Vec<Option<Vec<String>>>> = partition_table
         .iter_ids()
         .map(|id| (u32::from(*id), Vec::new()))
         .collect();
     for row in rows {
         let row = SnapshotFeaturesRow::deserialize(row)?;
-        if let Some(features) = row.latest_snapshot_features {
-            reports.entry(row.partition_id).or_default().push(features);
-        }
+        reports
+            .entry(row.partition_id)
+            .or_default()
+            .push(row.latest_snapshot_features);
     }
 
     let mut table = Table::new_styled();
     table.set_styled_header(vec!["PARTITION", "LATEST SNAPSHOT LACKS"]);
     let mut failed = 0;
+    let mut without_repository = 0;
     for (partition_id, reports) in &reports {
-        let lacking = match missing_features(&opts.features, reports) {
-            Some(missing) if missing.is_empty() => continue,
-            Some(missing) => Cell::new(missing.join(", ")).fg(Color::Red),
-            None => Cell::new("unknown: no worker node reports the partition").fg(Color::Red),
+        let lacking = if reports.is_empty() {
+            Cell::new("unknown: no worker node reports the partition").fg(Color::Red)
+        } else {
+            match missing_features(&opts.features, reports.iter().flatten()) {
+                Some(missing) if missing.is_empty() => continue,
+                Some(missing) => Cell::new(missing.join(", ")).fg(Color::Red),
+                None => {
+                    without_repository += 1;
+                    continue;
+                }
+            }
         };
         failed += 1;
         table.add_row(vec![Cell::new(partition_id), lacking]);
     }
 
+    let checked = reports.len() - without_repository;
+    if without_repository > 0 && checked == 0 {
+        c_success!(
+            "No worker node has a snapshot repository configured, so partitions aren't restored \
+            from snapshots and there is nothing to check."
+        );
+        return Ok(());
+    }
+    if without_repository > 0 {
+        c_warn!(
+            "Skipped {without_repository} partitions whose worker nodes have no snapshot \
+            repository configured."
+        );
+    }
+
     let features = opts.features.join(", ");
     if failed == 0 {
-        c_success!(
-            "The latest snapshots of all {} partitions have: {features}",
-            reports.len()
-        );
+        c_success!("The latest snapshots of all {checked} checked partitions have: {features}");
         return Ok(());
     }
     c_println!("{table}");
     bail!(
-        "The latest snapshots of {failed} of {} partitions lack some of: {features}",
-        reports.len()
+        "The latest snapshots of {failed} of {checked} checked partitions lack some of: {features}"
     );
 }
 
-/// The `features` that the partition's latest snapshot lacks, given what its replicas report
-/// about it, or `None` if no replica reports it. A replica can report an older snapshot than
-/// another one. Since nothing turns off a feature that can be required, the replica that reports
-/// the most of `features` reports the newest snapshot.
-fn missing_features<'a>(features: &'a [String], reports: &[Vec<String>]) -> Option<Vec<&'a str>> {
+/// The `features` that the partition's latest snapshot lacks, given what its replicas with a
+/// snapshot repository report about it, or `None` if there are no such reports. A replica can
+/// report an older snapshot than another one. Since nothing turns off a feature that can be
+/// required, the replica that reports the most of `features` reports the newest snapshot.
+fn missing_features<'a, 'r>(
+    features: &'a [String],
+    reports: impl IntoIterator<Item = &'r Vec<String>>,
+) -> Option<Vec<&'a str>> {
     reports
-        .iter()
+        .into_iter()
         .map(|reported| {
             features
                 .iter()

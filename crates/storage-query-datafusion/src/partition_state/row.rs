@@ -90,5 +90,7 @@ pub(crate) fn append_partition_row(
         row.partition_store_byte_offset(offset);
     }
 
-    row.latest_snapshot_features(state.latest_snapshot_features.enabled_names().map(Some));
+    if let Some(features) = &state.latest_snapshot_features {
+        row.latest_snapshot_features(features.enabled_names().map(Some));
+    }
 }
