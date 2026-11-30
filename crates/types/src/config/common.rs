@@ -1035,32 +1035,25 @@ macro_rules! experimental {
 // `is_<name>_enabled()` / `set_<name>()` accessors, and the entry exposed (under the bare
 // name, without the `experimental_enable_` prefix) by the admin `/version` API.
 experimental! {
-    /// # Query engine V2
+    /// # Default to query engine V2
     ///
-    /// Runs the experimental distributed query engine (V2) next to the default
-    /// one (V1): starts the query task service, and lets admin `/query` requests
-    /// select V2 with the header `X-Restate-Query-Engine: v2`. Off by default.
-    /// Enable it on every node that coordinates or serves queries, once all nodes
-    /// run v1.8.2 or newer, and restart them.
+    /// Every node runs the experimental distributed query engine (V2) next to
+    /// the default one (V1), and admin `/query` requests select it with the
+    /// header `X-Restate-Query-Engine: v2`. This option makes V2 the engine for
+    /// queries that don't select one: admin `/query` requests without an
+    /// `X-Restate-Query-Engine` header, which includes the `restate` CLI's
+    /// commands, and the queries `restatectl` sends to the cluster controller,
+    /// from `restatectl sql` without `--engine` and from its preview `status`,
+    /// `partitions list` and `logs list`, and the node's own queries, such as
+    /// the check whether the statistics tables are shown. An explicit `v1` or
+    /// `v2` still wins. Read when the node starts; restart to change it.
     ///
+    /// Enable it only once every node runs v1.8.2 or newer: V2 runs parts of a
+    /// query on other nodes, and a query fails on a node too old to run them.
     /// V2 serves most but not all of V1's tables; query the others with
     /// `X-Restate-Query-Engine: v1`. V2 doesn't bound the bytes of a batch yet: a
     /// query over large rows, such as big journal entries or state values, can
     /// fail when a batch exceeds `networking.message-size-limit`.
-    ///
-    /// Since v1.8.2
-    query_engine_v2,
-
-    /// # Default to query engine V2
-    ///
-    /// Uses V2 for queries that don't select an engine: admin `/query` requests
-    /// without an `X-Restate-Query-Engine` header, which includes the `restate`
-    /// CLI's commands, and the queries `restatectl` sends to the cluster
-    /// controller, from `restatectl sql` without `--engine` and from its preview
-    /// `status`, `partitions list` and `logs list`. An explicit `v1` or `v2`
-    /// still wins. Also enables V2 on the node, as
-    /// `experimental-enable-query-engine-v2` does. Read when the node starts;
-    /// restart to change it.
     ///
     /// Since v1.8.2
     query_engine_v2_default,
@@ -1231,6 +1224,25 @@ experimental! {
     /// Since v1.8.2
     vq_lifecycle_refined,
 
+    /// # Retire journal v1
+    ///
+    /// When enabled, partitions remove all data stored in journal v1, the journal format of
+    /// deployments that use a service protocol version older than V4. Invocations that haven't
+    /// completed yet are **killed** if they are pinned to such a deployment, or if they still
+    /// store their input in journal v1 because they were started before v1.7.0 and haven't run on
+    /// a deployment since. Completed invocations keep their result but lose their journal. A
+    /// partition retires journal v1 the next time a leader is elected on a node with this option.
+    /// Leaders running v1.9.0 or newer retire it regardless of this option, once every worker
+    /// node in the cluster runs v1.9.0 or newer.
+    ///
+    /// Only enable once all nodes run v1.8.2 or newer. Once a partition has retired journal v1,
+    /// it stays retired even if this option is removed.
+    ///
+    /// Once enabled, you **cannot** roll back to a Restate-server version older than v1.8.2.
+    ///
+    /// Since v1.8.2
+    retire_journal_v1,
+
     /// # Evenly spaced partition-key buckets for unscoped services
     ///
     /// When enabled while the cluster is provisioned, idempotent invocations of unscoped
@@ -1302,8 +1314,8 @@ experimental! {
 
     /// # Write large journal entries into the blob table
     ///
-    /// Journal entries larger than `worker.inline-journal-entry-threshold` are stored in the
-    /// blob table instead of the journal.
+    /// Large invocation outputs (the journal's `Output` entry) are stored in the blob table
+    /// instead of the journal.
     ///
     /// It only affects local storage, so nodes can enable it independently. However, partition
     /// snapshots taken where it's enabled can only be restored by v1.8.2 or newer, so only enable
@@ -1313,14 +1325,6 @@ experimental! {
     ///
     /// Since v1.8.2
     write_blob_table,
-}
-
-impl Experimental {
-    /// Whether this node runs query engine V2: enabled directly, or by making it
-    /// the default for admin queries, which implies it.
-    pub fn is_query_engine_v2_running(&self) -> bool {
-        self.is_query_engine_v2_enabled() || self.is_query_engine_v2_default_enabled()
-    }
 }
 
 serde_with::with_prefix!(pub prefix_tokio_console "tokio_console_");

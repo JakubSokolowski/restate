@@ -8,12 +8,13 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use arrow::ipc::CompressionType;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, exec_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -47,6 +48,7 @@ use restate_types::net::distributed_query::{
     QueryTaskInstalled, QueryTaskReply, QueryTaskReplyBody, QueryTaskRequest, TaskOutcome,
 };
 use restate_types::net::{ProtocolVersion, RpcRequest};
+use restate_util_string::ReString;
 
 use crate::encode_schema;
 use crate::environment::DataFusionEnv;
@@ -352,6 +354,13 @@ impl DistributedQueryServer {
                             // and the request's first poll. It stays marked until the
                             // reply is sent.
                             let in_flight = task.as_ref().map(|task| task.activity.begin());
+                            // Its filters too are applied here, in the order requests
+                            // arrive, as Filters requests' are: a later version of a
+                            // filter is never replaced by this one.
+                            let applied = match &task {
+                                Some(task) => super::relay::apply_filters(&task.plan, &request.filters, &task.context),
+                                None => Ok(()),
+                            };
                             #[cfg(test)]
                             let (tamper, hold, failure) = {
                                 let tampered = self.tamper.lock();
@@ -368,7 +377,10 @@ impl DistributedQueryServer {
                                 let result = match task {
                                     #[cfg(test)]
                                     Some(_) if failure.is_some() => Err(protocol_error(failure.unwrap_or_default())),
-                                    Some(task) => task.execute(request).await,
+                                    Some(task) => match applied {
+                                        Ok(()) => task.execute(request).await,
+                                        Err(error) => Err(error),
+                                    },
                                     None => Err(protocol_error("query task is not installed")),
                                 };
                                 #[cfg(test)]
@@ -396,6 +408,20 @@ impl DistributedQueryServer {
                                 drop(in_flight);
                                 None
                             });
+                        }
+                        QueryTaskRequest::Filters(request) => {
+                            // Applied here, in arrival order, so that an earlier
+                            // version of a filter never replaces a later one. An update
+                            // is activity: it keeps the task from being reaped as idle.
+                            // A task that is gone reads no filters.
+                            let result = match tasks.get(&(peer, request.id)) {
+                                Some(task) => {
+                                    let _in_flight = task.activity.begin();
+                                    super::relay::apply_filters(&task.plan, &request.filters, &task.context)
+                                }
+                                None => Ok(()),
+                            };
+                            reply.send(task_reply(result.map(|()| QueryTaskReplyBody::FiltersApplied(())), origin));
                         }
                         QueryTaskRequest::Unknown => reply.send(task_reply(Err(protocol_error("unknown query task request")), origin)),
                     }
@@ -499,6 +525,36 @@ fn closed_error() -> DataFusionError {
         QueryFailureKind::CANCELLED,
         "query task closed",
     )))
+}
+
+/// Sets a task's options ([`TASK_OPTIONS`](super::transport::TASK_OPTIONS)) on its
+/// session. A key this node's DataFusion doesn't know, which another version added
+/// or renamed, is skipped, so that nodes on different DataFusion versions still run
+/// each other's tasks; it is logged at debug level, since it recurs on every task
+/// while a cluster runs two versions. A known key with an invalid value fails the
+/// task.
+pub(super) fn set_task_options(
+    config: &mut ConfigOptions,
+    options: &BTreeMap<ReString, ReString>,
+) -> Result<()> {
+    static KNOWN: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        ConfigOptions::new()
+            .entries()
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect()
+    });
+    for (name, value) in options {
+        if !name.starts_with("datafusion.") {
+            return Err(protocol_error(format!("invalid task option {name}")));
+        }
+        if !KNOWN.contains(name.as_str()) {
+            tracing::debug!(option = %name, "Skipping a query task option this node's DataFusion doesn't know");
+            continue;
+        }
+        config.set(name, value)?;
+    }
+    Ok(())
 }
 
 /// A request that doesn't fit the task's state, as a `PROTOCOL` task failure.
@@ -691,7 +747,7 @@ impl InstalledTask {
             let metadata = Arc::clone(&metadata);
             let collector = captured_collector.clone();
             async move {
-                let builder = ctx
+                let mut builder = ctx
                     .builder
                     .with_session_id(id.session_id.to_string())
                     .with_distributed_user_codec(SourceCodec {
@@ -704,13 +760,11 @@ impl InstalledTask {
                             Ok(WorkerPlanRewriteEventResponse::new(ev.plan))
                         },
                     );
+                // Before the state is built: building it gives functions that read an
+                // option, such as `to_timestamp` the time zone, the session's value.
+                let config = builder.config().get_or_insert_with(SessionConfig::new);
+                set_task_options(config.options_mut(), &options)?;
                 let mut state = env.build_worker_state(builder)?;
-                for (name, value) in options {
-                    if !name.starts_with("datafusion.") {
-                        return Err(protocol_error(format!("invalid task option {name}")));
-                    }
-                    state.config_mut().options_mut().set(&name, &value)?;
-                }
                 state.config_mut().set_extension(Arc::new(id.query_ts));
                 state.config_mut().set_extension(metadata);
                 if let Some(collector) = collector {

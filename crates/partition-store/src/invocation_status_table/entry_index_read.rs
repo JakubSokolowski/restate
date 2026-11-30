@@ -42,13 +42,18 @@
 //! lane (Finished, Cancelled): t5       ─┘
 //! ```
 //!
-//! A query names the invocations' `stage`, `effective_status`, public `status`
-//! or `completion_result`, which select the lanes their entries can be in
-//! ([`EntryByStatusCreatedKey::lanes`]). One probe of the index finds which of
-//! them have keys, and only those are read. The probe and the lanes' discovery
-//! share the limits of one read; past them the read scans instead, before it
-//! returns anything. Later, each step advances one lane, and every lane has its
-//! next key at hand before the read hands out the earliest.
+//! A query names the invocations' `stage`, `effective_status`, `completed`,
+//! public `status` or `completion_result`, which select the lanes their entries
+//! can be in ([`EntryByStatusCreatedKey::lanes`]). One probe of the index finds
+//! which of them have keys, and only those are read. The probe and the lanes'
+//! discovery share the limits of one read; past them the read scans instead,
+//! before it returns anything. Later, each step advances one lane, and every
+//! lane has its next key at hand before the read hands out the earliest.
+//!
+//! A query in the order invocations entered their stage, such as the newest
+//! finished ones, reads `entry_by_status_transitioned/1` the same way: the same
+//! lanes, each newest transitioned first. Its keys hold when each entry entered
+//! its stage instead of when it was created.
 //!
 //! An index finds every invocation only once the partition has fully migrated
 //! to vqueues and the index is Complete ([`EntryIndexRead::unusable`]). Both are
@@ -69,8 +74,20 @@
 //!
 //! State mutations in the index are skipped. Every invocation entry must have
 //! its invocation's status, of the same incarnation (created by the same
-//! record) and created at the same millisecond: anything else fails the read
-//! instead of returning a wrong row.
+//! record) and, where the key holds it, created at the same millisecond:
+//! anything else fails the read instead of returning a wrong row.
+//!
+//! A **keys-only** read ([`EntryIndexCursor::open_keys`]) hands out each
+//! invocation as its key holds it ([`InvocationKeyRow`]): its ID, service,
+//! handler, scope and creation time, and in a status lane its entry's stage and
+//! stored status; through `entry_by_status_transitioned/1`, when its entry
+//! entered its stage instead of when it was created. It fetches no status, so
+//! it doesn't check the entry against one either. That relies on the invariant
+//! the check guards: an invocation and its entry are created and deleted by the
+//! same command, with the same creation time, record and target, and a
+//! Complete index has exactly one key per entry, maintained with it. A
+//! keys-only read, like any other, reads only a Complete index of a fully
+//! migrated partition.
 
 use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
@@ -80,13 +97,17 @@ use restate_rocksdb::reads::{OwnedPinnedBatch, ReadSnapshot as RocksReadSnapshot
 use restate_storage_api::StorageError;
 use restate_storage_query_api::SelectionSchema;
 use restate_storage_query_api::scan::{CursorStep, ReadDirection};
+use restate_storage_query_api::schema::index::IndexRestriction;
 use restate_storage_query_api::selection::{Selection, ValuePredicate};
 use restate_storage_query_api::tables::index::{
     EntryByCreated as EntryIndex, EntryByCreatedClause as EntryIndexClause,
     EntryByCreatedColumn as EntryIndexColumn, EntryByStatusCreated as StatusIndex,
     EntryByStatusCreatedClause as StatusIndexClause,
-    EntryByStatusCreatedColumn as StatusIndexColumn,
+    EntryByStatusCreatedColumn as StatusIndexColumn, EntryByStatusTransitioned as TransitionIndex,
+    EntryByStatusTransitionedClause as TransitionIndexClause,
+    EntryByStatusTransitionedColumn as TransitionIndexColumn,
 };
+use restate_types::ServiceName;
 use restate_types::identifiers::{InvocationId, WithPartitionKey};
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::{CanonicalEntryId, Seq};
@@ -101,11 +122,11 @@ use crate::registry::IndexKind;
 use crate::status_lanes::{Lanes, StatusLanes};
 use crate::vqueue_table::{
     EntryByCreated, EntryByCreatedKey, EntryByStatusCreated, EntryByStatusCreatedKey,
-    EntryStatusKey, EntryTargetValueRef,
+    EntryByStatusTransitioned, EntryByStatusTransitionedKey, EntryStatusKey, EntryTargetValueRef,
 };
 use crate::{ReadSnapshot, Result};
 
-use super::read_cursor::{InvocationEntry, decode_entry};
+use super::read_cursor::{InvocationEntry, InvocationKeyRow, decode_entry};
 use super::{
     INVOCATION_STATUS_MULTI_GET_BATCH_SIZE, InvocationStatusKey, create_invocation_status_key,
 };
@@ -258,6 +279,8 @@ enum IndexRead {
     Created(Arc<KeySelection<EntryByCreatedKey>>),
     /// `entry_by_status_created/1`, a lane per stage and status.
     Status(StatusLanes<EntryByStatusCreatedKey>),
+    /// `entry_by_status_transitioned/1`, a lane per stage and status.
+    Transitioned(StatusLanes<EntryByStatusTransitionedKey>),
 }
 
 impl EntryIndexRead {
@@ -277,14 +300,16 @@ impl EntryIndexRead {
         })
     }
 
-    /// A read of `entry_by_status_created/1`, of the lanes `selection`'s
-    /// invocations can be in.
+    /// A read of `entry_by_status_created/1`, of the lanes the invocations of
+    /// one of `restriction`'s alternatives can be in, each restricted by their
+    /// union.
     pub fn prepare_by_status(
-        selection: &Selection<StatusIndex>,
+        restriction: &IndexRestriction<StatusIndex>,
         direction: ReadDirection,
     ) -> Result<Self> {
+        let selection = restriction.union();
         let lanes = StatusLanes::new(
-            EntryByStatusCreatedKey::lanes(selection),
+            EntryByStatusCreatedKey::lanes(restriction.alternatives()),
             |stages, statuses| EntryByStatusCreatedKey::prepare_lanes(selection, stages, statuses),
         )?;
         Ok(Self {
@@ -294,6 +319,34 @@ impl EntryIndexRead {
                 StatusIndexColumn::TargetHandlerName,
                 |clause| match clause {
                     StatusIndexClause::TargetHandlerName(predicate) => Some(predicate),
+                    _ => None,
+                },
+            )),
+            direction,
+        })
+    }
+
+    /// A read of `entry_by_status_transitioned/1`, of the lanes the invocations
+    /// of one of `restriction`'s alternatives can be in, each restricted by
+    /// their union: newest transitioned first or, backwards, oldest first.
+    pub fn prepare_by_status_transitioned(
+        restriction: &IndexRestriction<TransitionIndex>,
+        direction: ReadDirection,
+    ) -> Result<Self> {
+        let selection = restriction.union();
+        let lanes = StatusLanes::new(
+            EntryByStatusTransitionedKey::lanes(restriction.alternatives()),
+            |stages, statuses| {
+                EntryByStatusTransitionedKey::prepare_lanes(selection, stages, statuses)
+            },
+        )?;
+        Ok(Self {
+            index: IndexRead::Transitioned(lanes),
+            conditions: Arc::new(EntryConditions::of(
+                selection,
+                TransitionIndexColumn::TargetHandlerName,
+                |clause| match clause {
+                    TransitionIndexClause::TargetHandlerName(predicate) => Some(predicate),
                     _ => None,
                 },
             )),
@@ -319,6 +372,7 @@ impl EntryIndexRead {
         let definition = match self.index {
             IndexRead::Created(_) => EntryByCreated::DEFINITION,
             IndexRead::Status(_) => EntryByStatusCreated::DEFINITION,
+            IndexRead::Transitioned(_) => EntryByStatusTransitioned::DEFINITION,
         };
         Ok(if !snapshot.fully_migrated_to_vqueues()? {
             Some(ScanReason::NotMigrated)
@@ -338,6 +392,7 @@ impl EntryIndexRead {
             + match &self.index {
                 IndexRead::Created(selection) => selection.shared_retained_bytes(),
                 IndexRead::Status(lanes) => lanes.retained_bytes(),
+                IndexRead::Transitioned(lanes) => lanes.retained_bytes(),
             }
     }
 }
@@ -428,10 +483,46 @@ impl EntryConditions {
     }
 }
 
+/// What one key of an entry index holds of its entry: its canonical ID, when
+/// it was created (but in `entry_by_status_transitioned/1`), its service, the
+/// key's value (its handler and scope) and, for a status lane, its stage and
+/// stored status, which the lane's keys lead with, and in
+/// `entry_by_status_transitioned/1` when it entered its stage.
+struct IndexKey<'a> {
+    canonical_id: CanonicalEntryId,
+    created_at: Option<MillisSinceEpoch>,
+    service: ServiceName,
+    value: &'a [u8],
+    entry: Option<InvocationEntry>,
+}
+
+/// What a keys-only read keeps of the key it is on, besides the key's value,
+/// which the merge still holds.
+struct KeptKey {
+    id: InvocationId,
+    created_at: Option<MillisSinceEpoch>,
+    service: ServiceName,
+    entry: Option<InvocationEntry>,
+}
+
+/// What a read hands out for each invocation it finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hands {
+    /// Its status, fetched with its window's.
+    Status,
+    /// Its status and its entry: a status lane's from its keys, unless the
+    /// read hands out the entries' transition times, which the keys don't
+    /// hold; any other's fetched with the statuses.
+    StatusAndEntry { transitions: bool },
+    /// Its key alone, fetching nothing ([`EntryIndexCursor::current_key`]).
+    Key,
+}
+
 /// The index read the cursor merges.
 enum Source {
     Created(OrderedRuns<EntryByCreated>),
     Lanes(Lanes<EntryByStatusCreated>),
+    Transitioned(Lanes<EntryByStatusTransitioned>),
 }
 
 impl Source {
@@ -439,45 +530,63 @@ impl Source {
         match self {
             Self::Created(runs) => runs.advance(),
             Self::Lanes(lanes) => lanes.advance(),
+            Self::Transitioned(lanes) => lanes.advance(),
         }
     }
 
-    /// The entry of the key the last step produced: its canonical ID, when it
-    /// was created, the key's value and, for a status lane, the entry's stage
-    /// and stored status, which the lane's keys lead with.
-    fn current(
-        &self,
-    ) -> Result<(
-        CanonicalEntryId,
-        MillisSinceEpoch,
-        &[u8],
-        Option<InvocationEntry>,
-    )> {
+    /// The entry of the key the last step produced.
+    fn current(&self) -> Result<IndexKey<'_>> {
         Ok(match self {
             Self::Created(runs) => {
                 let (key, value) = runs.current()?;
                 let key = key.decode_all()?;
-                (
-                    key.canonical_id,
-                    key.created_at.0.to_unix_millis(),
+                IndexKey {
+                    canonical_id: key.canonical_id,
+                    created_at: Some(key.created_at.0.to_unix_millis()),
+                    service: key.target_service_name,
                     value,
-                    None,
-                )
+                    entry: None,
+                }
             }
             Self::Lanes(lanes) => {
                 let (key, value) = lanes.current()?;
                 let key = key.decode_all()?;
-                let entry = InvocationEntry {
-                    stage: key.stage,
-                    status: key.status,
-                };
-                (
-                    key.canonical_id,
-                    key.created_at.0.to_unix_millis(),
+                IndexKey {
+                    canonical_id: key.canonical_id,
+                    created_at: Some(key.created_at.0.to_unix_millis()),
+                    service: key.target_service_name,
                     value,
-                    Some(entry),
-                )
+                    entry: Some(InvocationEntry {
+                        stage: key.stage,
+                        status: key.status,
+                        transitioned_at: None,
+                    }),
+                }
             }
+            Self::Transitioned(lanes) => {
+                let (key, value) = lanes.current()?;
+                let key = key.decode_all()?;
+                IndexKey {
+                    canonical_id: key.canonical_id,
+                    created_at: None,
+                    service: key.target_service_name,
+                    value,
+                    entry: Some(InvocationEntry {
+                        stage: key.stage,
+                        status: key.status,
+                        transitioned_at: Some(key.transitioned_at.0.to_unix_millis()),
+                    }),
+                }
+            }
+        })
+    }
+
+    /// The value of the key the last step produced.
+    fn value(&self) -> Result<&[u8]> {
+        Ok(match self {
+            Self::Created(runs) => runs.current()?.1,
+            Self::Lanes(lanes) => lanes.current()?.1,
+            Self::Transitioned(lanes) => lanes.current()?.1,
         })
     }
 
@@ -486,6 +595,7 @@ impl Source {
         match self {
             Self::Created(runs) => runs.examined(),
             Self::Lanes(lanes) => lanes.examined(),
+            Self::Transitioned(lanes) => lanes.examined(),
         }
     }
 
@@ -494,6 +604,7 @@ impl Source {
         match self {
             Self::Created(runs) => runs.runs(),
             Self::Lanes(lanes) => lanes.runs(),
+            Self::Transitioned(lanes) => lanes.runs(),
         }
     }
 
@@ -502,6 +613,7 @@ impl Source {
         match self {
             Self::Created(runs) => runs.retained_bytes(),
             Self::Lanes(lanes) => lanes.retained_bytes(),
+            Self::Transitioned(lanes) => lanes.retained_bytes(),
         }
     }
 }
@@ -515,19 +627,26 @@ pub(super) struct EntryIndexCursor {
     runs_done: bool,
     conditions: Arc<EntryConditions>,
     /// The window's invocations in index order, with their entries' creation
-    /// records and times.
-    window: Vec<(InvocationId, Seq, MillisSinceEpoch)>,
+    /// records and, where their keys hold them, creation times.
+    window: Vec<(InvocationId, Seq, Option<MillisSinceEpoch>)>,
     /// Next window position to hand out, once the window is fetched.
     next: Option<usize>,
     /// The window's entries, if the read asked for them: a status lane's from
     /// its keys, any other's fetched with the statuses.
     entries: Option<Vec<Option<InvocationEntry>>>,
+    /// Whether the read hands out the entries' transition times, which only
+    /// the entries hold: it fetches them even where a lane's keys tell the rest.
+    transitions: bool,
     key_buf: Vec<u8>,
     results: Option<OwnedPinnedBatch<RocksReadSnapshot<PhysicalPartition>>>,
     /// The bytes of the fetched statuses, charged while they're held.
     results_bytes: usize,
     /// Window position the cursor is on.
     current: Option<usize>,
+    /// Whether the read hands out its keys alone, fetching no status.
+    keys_only: bool,
+    /// The key a keys-only read is on.
+    key: Option<KeptKey>,
     held: Held,
     /// Learns how many statuses each multi-get requests, and how many index
     /// keys the read examined.
@@ -574,16 +693,40 @@ impl EntryIndexCursor {
         read: &EntryIndexRead,
         execution: &EntryIndexExecution,
     ) -> Result<Option<Self>> {
-        Self::open_with(snapshot, read, execution, false)
+        Self::open_with(snapshot, read, execution, None)
     }
 
-    /// [`Self::open`], also reading each invocation's entry if `entries`
-    /// ([`Self::entry`]).
+    /// [`Self::open`], also reading each invocation's entry if `entries` is
+    /// `Some(transitions)` ([`Self::entry`]), with its transition time if
+    /// `transitions`.
     pub(super) fn open_with(
         snapshot: &ReadSnapshot,
         read: &EntryIndexRead,
         execution: &EntryIndexExecution,
-        entries: bool,
+        entries: Option<bool>,
+    ) -> Result<Option<Self>> {
+        let hands = match entries {
+            Some(transitions) => Hands::StatusAndEntry { transitions },
+            None => Hands::Status,
+        };
+        Self::open_as(snapshot, read, execution, hands)
+    }
+
+    /// [`Self::open`] for a keys-only read: it hands out each invocation's key
+    /// alone ([`Self::current_key`]) and fetches nothing.
+    pub(super) fn open_keys(
+        snapshot: &ReadSnapshot,
+        read: &EntryIndexRead,
+        execution: &EntryIndexExecution,
+    ) -> Result<Option<Self>> {
+        Self::open_as(snapshot, read, execution, Hands::Key)
+    }
+
+    fn open_as(
+        snapshot: &ReadSnapshot,
+        read: &EntryIndexRead,
+        execution: &EntryIndexExecution,
+        hands: Hands,
     ) -> Result<Option<Self>> {
         let Execution {
             memory,
@@ -594,7 +737,7 @@ impl EntryIndexCursor {
         let memory = SharedMemory(Arc::new(Mutex::new(memory)));
         // Discovery's work counts even if it fails: the error stays the read's.
         let mut discovered = 0;
-        let opened = Self::try_open(snapshot, read, memory, entries, &mut discovered);
+        let opened = Self::try_open(snapshot, read, memory, hands, &mut discovered);
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) => {
@@ -611,7 +754,7 @@ impl EntryIndexCursor {
                 Arc::clone(&read.conditions),
                 held,
                 fetched,
-                entries,
+                hands,
             )),
             Opened::Scan(reason, examined) => {
                 // What discovery examined before it gave up is work done too.
@@ -634,26 +777,29 @@ impl EntryIndexCursor {
         snapshot: &ReadSnapshot,
         read: &EntryIndexRead,
         memory: SharedMemory,
-        entries: bool,
+        hands: Hands,
         discovered: &mut u64,
     ) -> Result<Opened> {
         if let Some(reason) = read.unusable(snapshot)? {
             return Ok(Opened::Scan(reason, 0));
         }
         // The caller's selections, their handler conditions included, and the
-        // window with its keys, before the window is allocated.
+        // window with its keys, before the window is allocated. A keys-only
+        // read has no window.
         let mut held = Held {
             memory: memory.clone(),
             bytes: 0,
         };
+        let window = WINDOW * std::mem::size_of::<(InvocationId, Seq, Option<MillisSinceEpoch>)>()
+            + WINDOW * KEY_LEN;
         held.grow(
             read.retained_bytes()
-                + WINDOW * std::mem::size_of::<(InvocationId, Seq, MillisSinceEpoch)>()
-                + WINDOW * KEY_LEN
-                + if entries {
-                    WINDOW * std::mem::size_of::<Option<InvocationEntry>>()
-                } else {
-                    0
+                + match hands {
+                    Hands::Status => window,
+                    Hands::StatusAndEntry { .. } => {
+                        window + WINDOW * std::mem::size_of::<Option<InvocationEntry>>()
+                    }
+                    Hands::Key => 0,
                 },
         )?;
         let lanes = match &read.index {
@@ -673,21 +819,29 @@ impl EntryIndexCursor {
                     }
                 });
             }
-            IndexRead::Status(lanes) => lanes,
-        };
-        Ok(
-            match Lanes::open(
+            IndexRead::Status(lanes) => Lanes::open(
                 snapshot,
                 lanes,
                 read.direction,
                 LIMITS,
                 (&memory, &mut held),
                 discovered,
-            )? {
-                Some(lanes) => Opened::Index(Source::Lanes(lanes), held),
-                None => Opened::Scan(ScanReason::TooManyRuns, *discovered),
-            },
-        )
+            )?
+            .map(Source::Lanes),
+            IndexRead::Transitioned(lanes) => Lanes::open(
+                snapshot,
+                lanes,
+                read.direction,
+                LIMITS,
+                (&memory, &mut held),
+                discovered,
+            )?
+            .map(Source::Transitioned),
+        };
+        Ok(match lanes {
+            Some(source) => Opened::Index(source, held),
+            None => Opened::Scan(ScanReason::TooManyRuns, *discovered),
+        })
     }
 
     fn new(
@@ -696,19 +850,24 @@ impl EntryIndexCursor {
         conditions: Arc<EntryConditions>,
         held: Held,
         fetched: Box<dyn Fn(usize, u64) + Send>,
-        entries: bool,
+        hands: Hands,
     ) -> Self {
+        let window = if hands == Hands::Key { 0 } else { WINDOW };
         Self {
             source: Some(source),
             runs_done: false,
             conditions,
-            window: Vec::with_capacity(WINDOW),
+            window: Vec::with_capacity(window),
             next: None,
-            entries: entries.then(|| Vec::with_capacity(WINDOW)),
-            key_buf: Vec::with_capacity(WINDOW * KEY_LEN),
+            entries: matches!(hands, Hands::StatusAndEntry { .. })
+                .then(|| Vec::with_capacity(WINDOW)),
+            transitions: hands == Hands::StatusAndEntry { transitions: true },
+            key_buf: Vec::with_capacity(window * KEY_LEN),
             results: None,
             results_bytes: 0,
             current: None,
+            keys_only: hands == Hands::Key,
+            key: None,
             held,
             fetched,
             reported: 0,
@@ -752,6 +911,7 @@ impl EntryIndexCursor {
         self.key_buf = Vec::new();
         self.next = None;
         self.current = None;
+        self.key = None;
         let held = self.held.bytes;
         self.held.shrink(held);
         self.snapshot = None;
@@ -773,6 +933,35 @@ impl EntryIndexCursor {
         };
         snapshot.check_active()?;
         self.current = None;
+        if self.keys_only {
+            // Each admitted key is a row: there is no status to fetch.
+            self.key = None;
+            if self.runs_done {
+                return Ok(CursorStep::Done);
+            }
+            return Ok(match source.advance()? {
+                CursorStep::Done => {
+                    self.runs_done = true;
+                    CursorStep::Done
+                }
+                CursorStep::Skipped => CursorStep::Skipped,
+                CursorStep::Record => {
+                    let key = source.current()?;
+                    match key.canonical_id.to_base_entry_id().to_invocation_id() {
+                        Some(id) if self.conditions.admit(&id, key.value)? => {
+                            self.key = Some(KeptKey {
+                                id,
+                                created_at: key.created_at,
+                                service: key.service,
+                                entry: key.entry,
+                            });
+                            CursorStep::Record
+                        }
+                        _ => CursorStep::Skipped,
+                    }
+                }
+            });
+        }
         if let Some(next) = self.next {
             if next < self.window.len() {
                 self.next = Some(next + 1);
@@ -798,13 +987,21 @@ impl EntryIndexCursor {
             CursorStep::Done => self.runs_done = true,
             CursorStep::Skipped => {}
             CursorStep::Record => {
-                let (canonical_id, created_at, value, entry) = source.current()?;
-                if let Some(id) = canonical_id.to_base_entry_id().to_invocation_id()
-                    && self.conditions.admit(&id, value)?
+                let key = source.current()?;
+                if let Some(id) = key.canonical_id.to_base_entry_id().to_invocation_id()
+                    && self.conditions.admit(&id, key.value)?
                 {
-                    self.window.push((id, canonical_id.seq(), created_at));
+                    self.window
+                        .push((id, key.canonical_id.seq(), key.created_at));
                     if let Some(entries) = &mut self.entries {
-                        entries.push(entry);
+                        // A lane's key of `entry_by_status_created/1` doesn't tell
+                        // the entry's transition time: `fetch_entries` reads the
+                        // entry if the read hands it out.
+                        entries.push(
+                            key.entry.filter(|entry| {
+                                !self.transitions || entry.transitioned_at.is_some()
+                            }),
+                        );
                     }
                 }
             }
@@ -846,7 +1043,8 @@ impl EntryIndexCursor {
     }
 
     /// Fetches the window's entries with one multi-get, if the read asked for
-    /// them and its index keys didn't tell them (`entry_by_created/1`'s don't).
+    /// them and its index keys didn't tell them: `entry_by_created/1`'s don't,
+    /// and a lane's don't tell their transition times.
     fn fetch_entries(&mut self) -> Result<()> {
         const ENTRY_KEY_LEN: usize = EntryStatusKey::serialized_length_fixed();
         let Some(entries) = &mut self.entries else {
@@ -905,9 +1103,11 @@ impl EntryIndexCursor {
                 seq.as_u64()
             )));
         }
-        // The index order is the creation order of SQL's `created_at` only if
-        // each entry was created with its invocation.
-        if status.inner.creation_time != created_at.as_u64() {
+        // The creation index order is the creation order of SQL's `created_at`
+        // only if each entry was created with its invocation.
+        if let Some(created_at) = created_at
+            && status.inner.creation_time != created_at.as_u64()
+        {
             return Err(StorageError::Generic(anyhow::anyhow!(
                 "invocation {id} was created at {} ms but its vqueue entry at {} ms",
                 status.inner.creation_time,
@@ -948,6 +1148,27 @@ impl EntryIndexCursor {
         let (id, ..) = self.window[slot];
         let value = self.value(slot)?.ok_or(StorageError::DataIntegrityError)?;
         Ok((id, value))
+    }
+
+    /// The invocation a keys-only read's step positioned on, as its key holds
+    /// it: an invocation's key always holds its handler.
+    pub(super) fn current_key(&self) -> Result<InvocationKeyRow<'_>> {
+        self.snapshot
+            .as_ref()
+            .ok_or(StorageError::DataIntegrityError)?
+            .check_active()?;
+        let (Some(key), Some(source)) = (&self.key, &self.source) else {
+            return Err(StorageError::DataIntegrityError);
+        };
+        let value = EntryTargetValueRef::decode(source.value()?)?;
+        Ok(InvocationKeyRow {
+            id: key.id,
+            created_at: key.created_at,
+            target_service_name: key.service.as_str(),
+            target_handler_name: value.handler.ok_or(StorageError::DataIntegrityError)?,
+            scope: value.scope,
+            entry: key.entry,
+        })
     }
 
     /// The entry of the invocation the step positioned on, if the read asked
@@ -1550,7 +1771,7 @@ mod tests {
         drop(tx);
         let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
         let read = |selection: Selection<StatusIndex>, direction| {
-            EntryIndexRead::prepare_by_status(&selection, direction).unwrap()
+            EntryIndexRead::prepare_by_status(&selection.into(), direction).unwrap()
         };
         let failure = || {
             Selection::All.and(EntryByStatusCreatedClause::CompletionResult(

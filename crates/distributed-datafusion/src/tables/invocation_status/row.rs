@@ -8,10 +8,11 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use restate_partition_store::invocation_status_table::InvocationEntry;
+use restate_partition_store::invocation_status_table::{InvocationEntry, InvocationKeyRow};
 use restate_storage_api::protobuf_types::v1::invocation_status_v2::{CompletionStatus, Status};
 use restate_storage_api::protobuf_types::v1::lazy::InvocationStatusV2Lazy;
 use restate_storage_api::protobuf_types::v1::source::Source;
+use restate_storage_query_api::schema::index::lane::{self, Shows};
 use restate_storage_query_api::tables::invocation_status::{
     InvocationStatusBatchBuilder, InvocationStatusRowWriter,
 };
@@ -21,8 +22,9 @@ use restate_types::invocation::{ServiceType, TraceId};
 use restate_types::vqueues::{EffectiveStatus, Seq};
 
 /// The columns read from the invocation's vqueue entry, the `entry` read with
-/// its status if the read asked for them ([`reads_entries`]): its stage and
-/// effective status, NULL without one, and the `status` and `completion_result`
+/// its status if the read asked for them ([`reads_entries`]): its stage,
+/// effective status and transition time, NULL without one, and the `status` and
+/// `completion_result`
 /// the effective status tells ([`EffectiveStatus::invocation_status`]) with
 /// `completed`, which fall back to the stored ones without an entry or without
 /// an effective status.
@@ -127,6 +129,9 @@ pub(super) fn append_row(
         && let Some(name) = effective.and_then(EffectiveStatus::name)
     {
         row.effective_status(name);
+    }
+    if let Some(at) = entry.and_then(|entry| entry.transitioned_at) {
+        row.transitioned_at(at.as_u64() as i64);
     }
     // The entry tells the status; the stored one shows only without it.
     let public = match effective.and_then(EffectiveStatus::invocation_status) {
@@ -287,6 +292,64 @@ pub(super) fn append_row(
     Ok(())
 }
 
+/// Appends the row of an invocation as an entry index's key holds it: only the
+/// columns the index covers, written as [`append_row`] writes them from the
+/// invocation's status and entry. The caller projects no other column: the
+/// creation time where the key holds it, and the transition time where it
+/// holds that.
+///
+/// A status lane's key tells the lane columns, each the value its lane image
+/// shows ([`lane`]), which for every pair that makes an effective status is the
+/// one the entry tells [`append_row`]. In the lanes of the `unknown` sentinel,
+/// a pair no code path writes, the deprecated `status` and `completion_result`
+/// show NULL where [`append_row`] shows the stored ones, as `effective_status`
+/// shows NULL in both: the convention for a stage or status outside supported
+/// operation, which no condition on a value selects either.
+pub(super) fn append_key_row(
+    builder: &mut InvocationStatusBatchBuilder,
+    key: &InvocationKeyRow<'_>,
+) {
+    let mut row = builder.row();
+    row.partition_key(key.id.partition_key());
+    if row.is_id_defined() {
+        row.fmt_id(key.id);
+    }
+    row.target_service_name(key.target_service_name);
+    row.target_handler_name(key.target_handler_name);
+    if let Some(scope) = key.scope {
+        row.scope(scope);
+    }
+    if let Some(at) = key.created_at {
+        row.created_at(at.as_u64() as i64);
+    }
+    let Some(entry) = key.entry else {
+        return;
+    };
+    if let Some(at) = entry.transitioned_at {
+        row.transitioned_at(at.as_u64() as i64);
+    }
+    let lane = (entry.stage, entry.status);
+    if let Shows::One(stage) = lane::stage(lane)
+        && let Some(name) = stage.name()
+    {
+        row.stage(name);
+    }
+    if let Shows::One(effective) = lane::effective_status(lane)
+        && let Some(name) = effective.name()
+    {
+        row.effective_status(name);
+    }
+    if let Shows::One(completed) = lane::completed(lane) {
+        row.completed(completed);
+    }
+    if let Shows::One(status) = lane::invocation_status(lane) {
+        row.status(status);
+    }
+    if let Shows::One(Some(result)) = lane::completion_result(lane) {
+        row.completion_result(result);
+    }
+}
+
 /// Whether a read with `projection` needs each invocation's entry: it shows,
 /// or filters on, a column read from it. Filters above a read keep their
 /// columns in its projection.
@@ -297,9 +360,16 @@ pub(super) fn reads_entries(projection: &datafusion::arrow::datatypes::Schema) -
         "stage",
         "effective_status",
         "completed",
+        "transitioned_at",
     ]
     .iter()
     .any(|name| projection.column_with_name(name).is_some())
+}
+
+/// Whether a read with `projection` needs each entry's transition time, which
+/// a status lane's keys don't hold.
+pub(super) fn reads_transitions(projection: &datafusion::arrow::datatypes::Schema) -> bool {
+    projection.column_with_name("transitioned_at").is_some()
 }
 
 fn fill_source(

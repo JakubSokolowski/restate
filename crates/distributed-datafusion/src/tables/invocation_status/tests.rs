@@ -478,6 +478,14 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         "target_handler_name = 'promise'",
         "target_handler_name >= 'p' AND target_handler_name < 'q'",
     );
+    let view_status_page = "SELECT id, status, target FROM sys_invocation \
+        WHERE target_service_name = 'Promises' AND target_handler_name = 'promise' \
+        ORDER BY created_at DESC NULLS LAST LIMIT 9";
+    // The view passes the entry's stage and effective status through to the
+    // table's read as they are: conditions the status index's lanes narrow by.
+    let view_page = "SELECT id, stage, effective_status FROM sys_invocation \
+        WHERE stage = 'finished' AND effective_status = 'killed' \
+        AND target_service_name = 'Promises' ORDER BY created_at DESC NULLS LAST LIMIT 9";
     let indexed = [
         page.to_owned(),
         offset_page.clone(),
@@ -524,25 +532,18 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         outcomes.clone(),
         every_lane.into(),
         handler_range.clone(),
+        // Pages of the view: its sort and LIMIT reach the table through the
+        // view's outer join to the invoker's state.
+        view_status_page.to_owned(),
+        view_page.to_owned(),
     ];
-    // A view page scans too, but the view passes the entry's stage and
-    // effective status through to the table's read as they are: conditions the
-    // status index's lanes narrow by.
-    let view_page = "SELECT id, stage, effective_status FROM sys_invocation \
-        WHERE stage = 'finished' AND effective_status = 'killed' \
-        AND target_service_name = 'Promises' ORDER BY created_at DESC NULLS LAST LIMIT 9";
-    // Scanned: another order, a tie-breaker, no LIMIT, or a view above the
-    // table.
+    // Scanned: another order, a tie-breaker, or no LIMIT.
     let scans = [
         page.replace("NULLS LAST", "NULLS LAST, id"),
         "SELECT target_service_name, COUNT(*) FROM sys_invocation_status \
          WHERE target_service_name IN ('Promises', 'Utils', 'Missing') \
          GROUP BY target_service_name ORDER BY target_service_name"
             .into(),
-        "SELECT id, status, target FROM sys_invocation WHERE target_service_name = 'Promises' \
-         AND target_handler_name = 'promise' ORDER BY created_at DESC NULLS LAST LIMIT 9"
-            .into(),
-        view_page.into(),
     ];
     let sorted = |mut rows: Vec<Vec<String>>| {
         rows.sort();
@@ -637,10 +638,12 @@ async fn invocations_read_through_the_entry_index_match_v1() {
     let plan = explained(view_page).await;
     let read = plan
         .lines()
-        .find(|line| line.contains("TableScanExec: table=sys_invocation_status"))
+        .find(|line| line.contains("IndexScanExec: table=sys_invocation_status"))
         .unwrap();
     assert!(
-        read.contains("stage@") && read.contains("effective_status@"),
+        read.contains("index=entry_by_status_created/1")
+            && read.contains("stage@")
+            && read.contains("effective_status@"),
         "{plan}"
     );
     // A partition that can't keep the index's order keeps the newest rows that
@@ -710,8 +713,8 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         "v1 scan"
     );
     // The entry's stage and effective status narrow the status index's lanes
-    // as the public status does. Promises has no failed or scheduled
-    // invocations: those pages are empty.
+    // as the public status does, and `completed` either way. Promises has no
+    // failed or scheduled invocations: those pages are empty.
     for (condition, index, found) in [
         ("", "entry_by_created/1", true),
         (
@@ -719,6 +722,8 @@ async fn invocations_read_through_the_entry_index_match_v1() {
             "entry_by_status_created/1",
             true,
         ),
+        ("AND completed", "entry_by_status_created/1", true),
+        ("AND NOT completed", "entry_by_status_created/1", true),
         (
             "AND effective_status = 'killed'",
             "entry_by_status_created/1",
@@ -924,14 +929,27 @@ async fn invocations_read_through_the_entry_index_match_v1() {
             .unwrap()
             .to_owned()
     };
-    let source = status_source(&analyzed(scheduled).await);
+    // With a column the indexes' keys don't hold, the read fetches each status.
+    // The UI's scheduled and oldest pages read only what the keys hold, and
+    // fetch none (below).
+    let fetching = |sql: &str| sql.replacen("SELECT", "SELECT modified_at,", 1);
+    let source = status_source(&analyzed(&fetching(scheduled)).await);
     assert_eq!(metric(&source, "output_rows"), Some(0), "{source}");
     assert_eq!(metric(&source, "entry_index_statuses"), Some(0), "{source}");
     let invoked = scheduled.replace("'scheduled'", "'invoked'");
-    let source = status_source(&analyzed(&invoked).await);
+    let source = status_source(&analyzed(&fetching(&invoked)).await);
     assert_eq!(
         metric(&source, "entry_index_statuses"),
         Some(counter_active),
+        "{source}"
+    );
+    let source = status_source(&analyzed(&invoked).await);
+    assert_eq!(
+        [
+            metric(&source, "output_rows"),
+            metric(&source, "entry_index_statuses")
+        ],
+        [Some(counter_active), Some(0)],
         "{source}"
     );
     assert!(
@@ -941,7 +959,7 @@ async fn invocations_read_through_the_entry_index_match_v1() {
     // Ten failures: one window of statuses, and fewer keys than the succeeded
     // invocations the read never visits.
     let succeeded = count("WHERE completion_result = 'success'").await;
-    let failures = status_source(&analyzed(&failed_page).await);
+    let failures = status_source(&analyzed(&fetching(&failed_page)).await);
     assert_eq!(
         metric(&failures, "entry_index_statuses"),
         Some(25),
@@ -991,7 +1009,7 @@ async fn invocations_read_through_the_entry_index_match_v1() {
             && !plan.contains("SortExec:"),
         "{plan}"
     );
-    let plan = analyzed(oldest).await;
+    let plan = analyzed(&fetching(oldest)).await;
     assert!(plan.contains("entry_index_reads=1"), "{plan}");
     assert_eq!(metric(&plan, "entry_index_runs"), Some(1), "{plan}");
     assert_eq!(metric(&plan, "entry_index_statuses"), Some(275), "{plan}");
@@ -999,10 +1017,17 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         metric(&plan, "entry_index_keys_examined") < Some(300),
         "{plan}"
     );
+    // The UI's query reads the keys alone, as far.
+    let plan = analyzed(oldest).await;
+    assert_eq!(metric(&plan, "entry_index_statuses"), Some(0), "{plan}");
+    assert!(
+        metric(&plan, "entry_index_keys_examined") < Some(300),
+        "{plan}"
+    );
     // The time window's one run, the service in its hour, backwards: it reads
     // back from the window's end, examining none of the keys older than it, and
     // one window of statuses, of the window's two handlers, holds its 7 rows.
-    let plan = analyzed(&window_oldest).await;
+    let plan = analyzed(&fetching(&window_oldest)).await;
     assert_eq!(
         [
             "entry_index_runs",
@@ -1011,6 +1036,19 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         ]
         .map(|name| metric(&plan, name)),
         [Some(1), Some(33), Some(25)],
+        "{plan}"
+    );
+    // The window's own query needs only what the keys hold, which the status
+    // index's hold too, but it sorts: the creation index's keys alone, read in
+    // order with its bound, not every status lane since the window's start.
+    let plan = analyzed(&window_oldest).await;
+    assert!(
+        plan.contains("index=entry_by_created/1, fallback_fetch=7"),
+        "{plan}"
+    );
+    assert_eq!(
+        ["entry_index_runs", "entry_index_statuses"].map(|name| metric(&plan, name)),
+        [Some(1), Some(0)],
         "{plan}"
     );
     // Too many runs: the read scans and sorts, before returning anything,
@@ -1112,10 +1150,10 @@ async fn invocations_read_through_the_entry_index_match_v1() {
     // Broken correspondence fails the read instead of returning wrong rows: an
     // entry of another incarnation at the same time, an entry created at another
     // time than its invocation, or one without an invocation.
-    let error = |sql: &'static str| {
+    let error = |sql: String| {
         let new = Arc::clone(&new);
         async move {
-            match new.execute(sql, Default::default()).await {
+            match new.execute(&sql, Default::default()).await {
                 Ok(response) => response.stream.try_collect::<Vec<_>>().await.err(),
                 Err(error) => panic!("planning fails: {error}"),
             }
@@ -1123,6 +1161,10 @@ async fn invocations_read_through_the_entry_index_match_v1() {
             .to_string()
         }
     };
+    // A keys-only read fetches no status, so it checks none of this: it reads
+    // only a Complete index of a migrated partition, whose invocations and
+    // entries are created and deleted together.
+    let promises_fetched = fetching(promises);
     // Each newer than the last, so the read meets it first.
     for (index, seq, created, expected) in [
         (
@@ -1154,18 +1196,311 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         );
         tx.commit().await.unwrap();
         drop(tx);
-        let message = error(promises).await;
+        let message = error(promises_fetched.clone()).await;
         assert!(message.contains(expected), "{message}");
     }
 }
+
+/// A query of only what the entry indexes' keys hold reads the keys alone, and
+/// returns V1's rows: through either index, newest or oldest first, and in no
+/// order, as counts since a time do. The keys hold an invocation's ID,
+/// partition key, service, handler, scope and creation time, and in the status
+/// index its stage, effective status, `completed`, status and result. Such a
+/// read fetches no status, and a state mutation the index holds is never a row.
+/// `canonical_id`, which an old invocation's status lacks, is fetched. Until the
+/// partition has fully migrated to vqueues, the same reads scan instead.
+#[restate_core::test]
+async fn covered_queries_read_the_entry_indexes_keys_alone() {
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    let mut config = Configuration::default();
+    config.common.experimental.set_indexes(true);
+    store.mark_fully_migrated_to_vqueues().await;
+    store
+        .verify_and_run_migrations(CancellationToken::new(), &config)
+        .await
+        .unwrap();
+    Configuration::set(config);
+
+    const BASE: u64 = 1_744_030_000_000;
+    let scope = restate_types::Scope::try_non_interned("tenant").unwrap();
+    let mut tx = store.transaction();
+    // Succeeded, killed, running and new invocations of a service, its scoped
+    // handler and an object's, created 10 ms apart. One status predates
+    // `creation_seq`.
+    for n in 0..40u64 {
+        let id = InvocationId::from_parts(n * 997, InvocationUuid::from_u128(n.into()));
+        let target = match n % 3 {
+            0 => InvocationTarget::service("Greeter", "greet"),
+            1 => InvocationTarget::scoped_service("Greeter", "hi", scope.clone()),
+            _ => InvocationTarget::virtual_object(
+                "Counter",
+                format!("k{n}"),
+                "add",
+                VirtualObjectHandlerType::Exclusive,
+            ),
+        };
+        let created = MillisSinceEpoch::new(BASE + n * 10);
+        let creation_seq = (n != 5).then(|| Seq::new(n));
+        let (status, stage, entry_status) = match n % 4 {
+            0 | 1 => {
+                let mut completed = CompletedInvocation::mock_neo();
+                completed.invocation_target = target.clone();
+                completed.timestamps = StatusTimestamps::init(created);
+                completed.creation_seq = creation_seq;
+                let outcome = if n % 4 == 1 {
+                    completed.response_result = ResponseResultRef::Failure(KILLED_INVOCATION_ERROR);
+                    Status::Killed
+                } else {
+                    Status::Succeeded
+                };
+                (
+                    InvocationStatus::Completed(completed),
+                    Stage::Finished,
+                    outcome,
+                )
+            }
+            2 => {
+                let mut invoked = InFlightInvocationMetadata::mock();
+                invoked.invocation_target = target.clone();
+                invoked.timestamps = StatusTimestamps::init(created);
+                invoked.creation_seq = creation_seq;
+                (
+                    InvocationStatus::Invoked(invoked),
+                    Stage::Running,
+                    Status::Started,
+                )
+            }
+            _ => {
+                let mut metadata = PreFlightInvocationMetadata::mock();
+                metadata.invocation_target = target.clone();
+                metadata.timestamps = StatusTimestamps::init(created);
+                metadata.creation_seq = creation_seq;
+                (
+                    InvocationStatus::Inboxed(InboxedInvocation {
+                        inbox_sequence_number: n,
+                        metadata,
+                    }),
+                    Stage::Inbox,
+                    Status::New,
+                )
+            }
+        };
+        tx.put_invocation_status(&id, &status).unwrap();
+        let created = UniqueTimestamp::from_unix_millis_unchecked(created);
+        let key = EntryKey::new(false, created.to_unix_millis(), n, EntryId::from(id));
+        // Entered their stages in the reverse of their creation order.
+        let mut stats = EntryStatistics::new(created, key.run_at());
+        stats.transitioned_at = UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(
+            BASE + 1_000 - n * 7,
+        ));
+        tx.create_vqueue_entry_status(
+            &EntryContext {
+                qid: &VQueueId::custom(id.partition_key(), "q"),
+                target: &target.entry_target_ref(),
+            },
+            EntryStateRef {
+                stage,
+                status: entry_status,
+                entry_key: &key,
+                metadata: &EntryMetadata::default(),
+                stats: &stats,
+            },
+        );
+    }
+    // In Counter's run and the new entries' lane, but no invocation.
+    let mutation = UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(BASE + 15));
+    let mutation_key = EntryKey::new(
+        false,
+        mutation.to_unix_millis(),
+        1,
+        EntryId::new(restate_types::vqueues::EntryKind::StateMutation, [9; 16]),
+    );
+    tx.create_vqueue_entry_status(
+        &EntryContext {
+            qid: &VQueueId::custom(7, "q"),
+            target: &EntryTargetRef::VirtualObject {
+                scope: None,
+                service: "Counter",
+                key: "k2",
+                handler: HandlerRef::StateMutation,
+            },
+        },
+        EntryStateRef {
+            stage: Stage::Inbox,
+            status: Status::New,
+            entry_key: &mutation_key,
+            metadata: &EntryMetadata::default(),
+            stats: &EntryStatistics::new(mutation, mutation_key.run_at()),
+        },
+    );
+    // The indexes registered on a migrated partition; the read checks the
+    // migration again in its own snapshot, which the test takes back first.
+    tx.put_state_machine_features(&PersistedFeatures::default())
+        .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let [old, new] = differential_sessions(&manager).await;
+
+    let since = |at: u64| format!("created_at >= to_timestamp_millis({})", BASE + at);
+    let by_created = |order: &str| {
+        format!(
+            "SELECT id, partition_key, target_service_name, target_handler_name, scope, \
+             created_at FROM sys_invocation_status ORDER BY created_at {order} NULLS LAST LIMIT 100"
+        )
+    };
+    let by_status = |order: &str| {
+        format!(
+            "SELECT id, stage, effective_status, completed, status, completion_result, \
+             created_at FROM sys_invocation_status WHERE stage IN ('finished', 'inbox') \
+             ORDER BY created_at {order} NULLS LAST LIMIT 100"
+        )
+    };
+    // The finished ones by when they finished, which their entries' keys in
+    // the transition index hold instead of when they were created.
+    let by_transition = |order: &str| {
+        format!(
+            "SELECT id, partition_key, target_service_name, target_handler_name, scope, stage, \
+             effective_status, completed, status, completion_result, transitioned_at \
+             FROM sys_invocation_status WHERE completed \
+             ORDER BY transitioned_at {order} NULLS LAST LIMIT 100"
+        )
+    };
+    // (query, the index read first)
+    let covered = [
+        (by_created("DESC"), "entry_by_created/1"),
+        (by_created("ASC"), "entry_by_created/1"),
+        (by_status("DESC"), "entry_by_status_created/1"),
+        (by_status("ASC"), "entry_by_status_created/1"),
+        (by_transition("DESC"), "entry_by_status_transitioned/1"),
+        (by_transition("ASC"), "entry_by_status_transitioned/1"),
+        (
+            format!(
+                "SELECT count(*) FROM sys_invocation_status \
+                 WHERE completed AND transitioned_at >= to_timestamp_millis({})",
+                BASE + 900
+            ),
+            "entry_by_status_transitioned/1",
+        ),
+        (
+            format!(
+                "SELECT count(*) FROM sys_invocation_status \
+                 WHERE effective_status = 'killed' AND {}",
+                since(100)
+            ),
+            "entry_by_status_created/1",
+        ),
+        (
+            format!(
+                "SELECT target_service_name, target_handler_name, scope, count(*) \
+                 FROM sys_invocation_status WHERE {} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
+                since(0)
+            ),
+            "entry_by_status_created/1",
+        ),
+    ];
+    let source = async |sql: &str| {
+        rows(new.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n")
+            .lines()
+            .find(|line| line.contains("IndexScanExec"))
+            .unwrap_or_else(|| panic!("an index read: {sql}"))
+            .to_owned()
+    };
+    let canonical = "SELECT id, canonical_id FROM sys_invocation_status ORDER BY created_at DESC NULLS LAST \
+         LIMIT 100";
+    // The killed ones by when they were killed, with what only their statuses
+    // hold: each status is fetched, and checked against its entry's creation
+    // record, the transition index's keys holding no creation time.
+    let killed = "SELECT id, created_at, modified_at, transitioned_at FROM sys_invocation_status \
+         WHERE effective_status = 'killed' ORDER BY transitioned_at DESC NULLS LAST LIMIT 100";
+    for migrated in [false, true] {
+        if migrated {
+            let mut tx = store.transaction();
+            tx.put_state_machine_features(&PersistedFeatures {
+                vqueues: true,
+                ..Default::default()
+            })
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        for (sql, index) in &covered {
+            let expected = rows(old.as_ref(), sql).await;
+            assert!(!expected.is_empty(), "{sql}");
+            assert_eq!(rows(new.as_ref(), sql).await, expected, "{sql}");
+            let read = source(sql).await;
+            assert!(read.contains(&format!("index={index}")), "{read}");
+            // The keys alone, or, not migrated, the scan.
+            let path = if migrated {
+                "entry_index_reads"
+            } else {
+                "entry_index_scans_not_migrated"
+            };
+            assert_eq!(metric(&read, path), Some(1), "{read}");
+            assert_eq!(metric(&read, "entry_index_statuses"), Some(0), "{read}");
+        }
+        // `canonical_id` is fetched: the old status shows none.
+        let expected = rows(old.as_ref(), canonical).await;
+        assert_eq!(rows(new.as_ref(), canonical).await, expected);
+        assert_eq!(expected.iter().filter(|row| row[1].is_empty()).count(), 1);
+        let read = source(canonical).await;
+        assert_eq!(
+            metric(&read, "entry_index_statuses"),
+            Some(if migrated { 40 } else { 0 }),
+            "{read}"
+        );
+        let expected = rows(old.as_ref(), killed).await;
+        assert_eq!(expected.len(), 10);
+        assert_eq!(rows(new.as_ref(), killed).await, expected);
+        let read = source(killed).await;
+        assert!(
+            read.contains("index=entry_by_status_transitioned/1"),
+            "{read}"
+        );
+        // The view's page reads the index too.
+        let view = killed.replace("sys_invocation_status", "sys_invocation");
+        assert_eq!(rows(new.as_ref(), &view).await, expected, "{view}");
+        assert_eq!(rows(old.as_ref(), &view).await, expected, "V1: {view}");
+        let read = source(&view).await;
+        assert!(
+            read.contains("index=entry_by_status_transitioned/1"),
+            "{read}"
+        );
+        assert_eq!(
+            metric(&read, "entry_index_statuses"),
+            Some(if migrated { 10 } else { 0 }),
+            "{read}"
+        );
+    }
+    // Every invocation once, newest first, and the state mutation's key read
+    // but never a row.
+    let read = source(&by_created("DESC")).await;
+    assert_eq!(metric(&read, "output_rows"), Some(40), "{read}");
+    assert!(
+        metric(&read, "entry_index_keys_examined") >= Some(41),
+        "{read}"
+    );
+}
+
+/// How long after it was created an invocation's entry entered its stage, in
+/// milliseconds: NULL without an entry.
+const TRANSITIONED_AFTER: &str =
+    "CAST(transitioned_at AS BIGINT) - CAST(created_at AS BIGINT) AS transitioned_after";
 
 /// The entry tells an invocation's `status` and `completion_result`, in the
 /// table and in the view, whatever the invocation stored: each effective
 /// status maps to one of each. Without an entry, or with a stored pair that
 /// makes no effective status, the stored ones show, `inboxed` as `pending`
-/// and `invoked` as `ready` in the view's status. V1 shows the same. Reads of
-/// the status index return exactly the invocations a scan finds with that
-/// status or result.
+/// and `invoked` as `ready` in the view's status. V1 shows the same, and both
+/// show when the entry entered its stage, NULL without one. Reads of the status
+/// index return exactly the invocations a scan finds with that status, result
+/// or `completed`, with their entries' transition times if asked.
 #[restate_core::test]
 async fn status_follows_the_entry() {
     RocksDbManager::init();
@@ -1296,6 +1631,8 @@ async fn status_follows_the_entry() {
     ];
     let mut expected = Vec::new();
     let mut orphans = HashSet::new();
+    // Entries in a pair that makes no effective status, the `unknown` sentinel.
+    let mut sentinels = HashSet::new();
     let mut tx = store.transaction();
     for (index, (entry, status, shown)) in cases.into_iter().enumerate() {
         let index = index as u64;
@@ -1326,6 +1663,11 @@ async fn status_follows_the_entry() {
                 let qid = VQueueId::custom(id.partition_key(), "q");
                 let created = UniqueTimestamp::from_unix_millis_unchecked(created);
                 let key = EntryKey::new(false, created.to_unix_millis(), index, EntryId::from(id));
+                // Entered its stage 500ms after it was created.
+                let mut stats = EntryStatistics::new(created, key.run_at());
+                stats.transitioned_at = UniqueTimestamp::from_unix_millis_unchecked(
+                    MillisSinceEpoch::new(created.to_unix_millis().as_u64() + 500),
+                );
                 tx.create_vqueue_entry_status(
                     &EntryContext {
                         qid: &qid,
@@ -1336,7 +1678,7 @@ async fn status_follows_the_entry() {
                         status: entry_status,
                         entry_key: &key,
                         metadata: &EntryMetadata::default(),
-                        stats: &EntryStatistics::new(created, key.run_at()),
+                        stats: &stats,
                     },
                 );
             }
@@ -1345,6 +1687,9 @@ async fn status_follows_the_entry() {
             }
         }
         let [table, view, stage, effective, result] = shown;
+        if entry.is_some() && effective.is_empty() {
+            sentinels.insert(id.to_string());
+        }
         expected.push((
             id.to_string(),
             table,
@@ -1353,6 +1698,7 @@ async fn status_follows_the_entry() {
             effective,
             result,
             table == "completed",
+            if entry.is_some() { "500" } else { "" },
         ));
     }
     tx.put_state_machine_features(&PersistedFeatures {
@@ -1368,7 +1714,7 @@ async fn status_follows_the_entry() {
         let mut rows: Vec<Vec<String>> = expected
             .iter()
             .map(
-                |(id, table, in_view, stage, effective, result, completed)| {
+                |(id, table, in_view, stage, effective, result, completed, transitioned)| {
                     vec![
                         id.clone(),
                         if view { in_view } else { table }.to_string(),
@@ -1376,6 +1722,7 @@ async fn status_follows_the_entry() {
                         stage.to_string(),
                         effective.to_string(),
                         completed.to_string(),
+                        transitioned.to_string(),
                     ]
                 },
             )
@@ -1385,8 +1732,8 @@ async fn status_follows_the_entry() {
     };
     for (table, view) in [("sys_invocation_status", false), ("sys_invocation", true)] {
         let sql = format!(
-            "SELECT id, status, completion_result, stage, effective_status, completed \
-             FROM {table} ORDER BY id"
+            "SELECT id, status, completion_result, stage, effective_status, completed, \
+             {TRANSITIONED_AFTER} FROM {table} ORDER BY id"
         );
         assert_eq!(rows(new.as_ref(), &sql).await, shown(view), "{sql}");
         assert_eq!(rows(old.as_ref(), &sql).await, shown(view), "V1: {sql}");
@@ -1400,8 +1747,9 @@ async fn status_follows_the_entry() {
     assert_eq!(rows(new.as_ref(), sql).await, statuses, "{sql}");
     assert_eq!(rows(old.as_ref(), sql).await, statuses, "V1: {sql}");
 
-    // Each status and result through the status index: the invocations a scan
-    // finds with it, but the orphans, which the index can't find.
+    // Each status, result and `completed` through the status index: the
+    // invocations a scan finds with it, but the orphans, which the index can't
+    // find.
     let conditions = [
         "inboxed",
         "scheduled",
@@ -1416,37 +1764,93 @@ async fn status_follows_the_entry() {
         "completion_result = 'success'".to_owned(),
         "completion_result = 'failure'".to_owned(),
         "completion_result IS NULL AND status = 'invoked'".to_owned(),
+        "completed".to_owned(),
+        "NOT completed".to_owned(),
     ]);
+    // Read for the IDs alone, the keys answer; with `modified_at`, which they
+    // don't hold, each status is fetched, and with `transitioned_at`, which the
+    // keys don't hold either, each entry too.
+    let without = |rows: Vec<Vec<String>>, skipped: &HashSet<String>| {
+        let mut ids: Vec<_> = rows
+            .into_iter()
+            .map(|row| row[0].clone())
+            .filter(|id| !skipped.contains(id))
+            .collect();
+        ids.sort();
+        ids
+    };
     for condition in conditions {
-        let page = format!(
-            "SELECT id FROM sys_invocation_status WHERE {condition} \
-             ORDER BY created_at DESC NULLS LAST LIMIT 100"
-        );
-        let plan = rows(new.as_ref(), &format!("EXPLAIN {page}"))
-            .await
-            .concat()
-            .join("\n");
-        assert!(
-            plan.contains("index=entry_by_status_created/1"),
-            "{page}: {plan}"
-        );
-        let mut scanned: Vec<_> = rows(
+        let page = |columns: &str| {
+            format!(
+                "SELECT {columns} FROM sys_invocation_status WHERE {condition} \
+                 ORDER BY created_at DESC NULLS LAST LIMIT 100"
+            )
+        };
+        let (keys, fetched) = (page("id"), page("id, modified_at"));
+        let transitioned = page(&format!("id, {TRANSITIONED_AFTER}"));
+        for page in [&keys, &fetched, &transitioned] {
+            let plan = rows(new.as_ref(), &format!("EXPLAIN {page}"))
+                .await
+                .concat()
+                .join("\n");
+            assert!(
+                plan.contains("index=entry_by_status_created/1"),
+                "{page}: {plan}"
+            );
+        }
+        let scanned = rows(
             new.as_ref(),
             &format!(
                 "SELECT id FROM sys_invocation_status WHERE {condition} \
                  ORDER BY created_at DESC NULLS LAST, id"
             ),
         )
+        .await;
+        let read = without(rows(new.as_ref(), &fetched).await, &orphans);
+        assert!(!read.is_empty(), "{fetched}");
+        assert_eq!(read, without(scanned.clone(), &orphans), "{fetched}");
+        let with_transitions = rows(new.as_ref(), &transitioned).await;
+        assert!(
+            with_transitions.iter().all(|row| row[1] == "500"),
+            "{transitioned}: {with_transitions:?}"
+        );
+        assert_eq!(without(with_transitions, &orphans), read, "{transitioned}");
+        // The keys alone show NULL where the sentinel's fetched row shows its
+        // stored status and result (below): there, a condition on them selects
+        // the sentinel's invocation only when fetched.
+        let skipped = orphans.union(&sentinels).cloned().collect();
+        assert_eq!(
+            without(rows(new.as_ref(), &keys).await, &skipped),
+            without(scanned, &skipped),
+            "{keys}"
+        );
+    }
+    // The sentinel's row from the keys alone: its lane's stage and `completed`,
+    // NULL in what the stored status tells a fetched row, as in its effective
+    // status, for a pair outside supported operation.
+    let [sentinel] = sentinels.iter().collect::<Vec<_>>()[..] else {
+        panic!("one sentinel: {sentinels:?}");
+    };
+    let inbox = async |columns: &str| {
+        rows(
+            new.as_ref(),
+            &format!(
+                "SELECT {columns} FROM sys_invocation_status WHERE stage = 'inbox' \
+                 ORDER BY created_at DESC NULLS LAST LIMIT 100"
+            ),
+        )
         .await
         .into_iter()
-        .filter(|row| !orphans.contains(&row[0]))
-        .collect();
-        let mut read = rows(new.as_ref(), &page).await;
-        scanned.sort();
-        read.sort();
-        assert!(!read.is_empty(), "{page}");
-        assert_eq!(read, scanned, "{page}");
-    }
+        .find(|row| &row[0] == sentinel)
+        .unwrap()
+    };
+    let columns = "id, status, completion_result, stage, effective_status, completed";
+    let fetched = inbox(&format!("{columns}, modified_at")).await;
+    assert_eq!(fetched[1..6], ["invoked", "", "inbox", "", "false"]);
+    assert_eq!(
+        inbox(columns).await,
+        [sentinel.as_str(), "", "", "inbox", "", "false"]
+    );
 }
 
 /// Two partitions behind the workflow page, read in one lane or in two. One

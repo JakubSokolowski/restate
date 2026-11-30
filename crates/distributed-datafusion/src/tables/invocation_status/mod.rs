@@ -13,43 +13,37 @@ use std::ops::{ControlFlow, RangeBounds};
 use std::sync::Arc;
 
 use bilrost::{Message, OwnedMessage};
-use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::TableProvider;
 use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 use datafusion::physical_plan::{PhysicalExpr, SendableRecordBatchStream};
 
-use restate_partition_store::index::RegisteredIndex;
 use restate_partition_store::invocation_status_table::{
-    EntryIndexExecution, EntryIndexPath, EntryIndexRead, InvocationEntry,
-    InvocationStatusEntryRecords, InvocationStatusKey, InvocationStatusKeys,
-    InvocationStatusRecords, InvocationStatusScan, ScanReason,
+    EntryIndexExecution, EntryIndexPath, EntryIndexRead, InvocationEntry, InvocationKeyRecord,
+    InvocationKeyRecords, InvocationKeyRow, InvocationKeyScan, InvocationStatusEntryRecords,
+    InvocationStatusKey, InvocationStatusKeys, InvocationStatusRecords, InvocationStatusScan,
+    ScanReason,
 };
 use restate_partition_store::keys::selection::KeySelection;
-use restate_partition_store::vqueue_table::{
-    EntryByCreated as StoredEntryIndex, EntryByStatusCreated as StoredStatusIndex,
-    EntryByStatusCreatedKey,
-};
 use restate_storage_api::protobuf_types::v1::lazy::InvocationStatusV2Lazy;
 use restate_storage_query_api::ordering::NativeOrder;
 use restate_storage_query_api::schema::index::index_restriction;
+use restate_storage_query_api::selection::Selection;
 use restate_storage_query_api::selection::domain::Domain;
-use restate_storage_query_api::selection::{Selection, ValuePredicate};
 use restate_storage_query_api::tables::index::{
-    EntryByCreated, EntryByCreatedDomains, EntryByStatusCreated, EntryByStatusCreatedDomains,
+    EntryByCreated, EntryByStatusCreated, EntryByStatusTransitioned,
 };
 use restate_storage_query_api::tables::invocation_status::{
     InvocationStatus, InvocationStatusColumn,
 };
 use restate_storage_query_api::{LogicalSchema, RowSink, SelectionSchema};
-use restate_types::SemanticRestateVersion;
-use restate_types::config::Configuration;
 use restate_types::identifiers::{InvocationId, InvocationUuid, PartitionKey, WithPartitionKey};
 use restate_types::sharding::KeyRange;
 use restate_worker_api::PartitionCaptureRequirements;
 
 use crate::access::{
-    CompleteIndex, IndexAccess, IndexOrder, PrimaryKeys, PrimaryRead, PrimarySelection,
+    CompleteIndex, IndexAccess, PrimaryKeys, PrimaryRead, PrimarySelection, ViewReader,
+    check_reader, covers,
 };
 use crate::batches::{BatchSink, Batches, scan_rows_into};
 use crate::context::SelectPartitions;
@@ -75,20 +69,19 @@ impl PartitionSource for SysInvocationStatusTable {
         <InvocationStatusRecords as restate_storage_query_api::Table>::NATIVE_ORDERS;
     const ID_COLUMN: Option<InvocationStatusColumn> = Some(InvocationStatusColumn::Id);
     const PRIMARY_ACCESS: Option<crate::access::SelectPrimary> = Some(select_primary);
-    // A query whose stages or statuses narrow the status index's lanes reads
-    // it; any other, the creation index, which checks them on each candidate.
+    // In this order (see `crate::access`): a query whose stages or statuses
+    // narrow the status indexes' lanes reads one of them, the one whose order
+    // it asks for, creation or transition time; any other, the creation index,
+    // which checks them on each entry it reads. None states a preference.
     const INDEXES: &'static [IndexAccess<InvocationStatus>] = &[
         IndexAccess::of::<StatusIndex>(),
+        IndexAccess::of::<TransitionIndex>(),
         IndexAccess::of::<EntryIndex>(),
     ];
 }
 
-/// The entry index `entry_by_created/1`, read for the invocations it finds. It
-/// holds every invocation once its partition has fully migrated to vqueues and
-/// the index is Complete; until then, each partition's read scans instead,
-/// before returning anything. Its policy: the query asks for the newest
-/// invocations, or the oldest, of all services or a few, so the read merges one
-/// creation hour's runs at a time, a run per service, and stops early:
+/// The invocations through `entry_by_created/1`, the newest or oldest first, of
+/// all services or a few, such as the UI's
 ///
 /// ```sql
 /// SELECT id FROM sys_invocation_status
@@ -97,74 +90,18 @@ impl PartitionSource for SysInvocationStatusTable {
 /// LIMIT 51
 /// ```
 ///
-/// Oldest first (`ORDER BY created_at ASC … LIMIT 250`) reads each run from
-/// its oldest end. Another order scans instead. Other conditions, such as
-/// `status = 'scheduled'`, are checked on each candidate
-/// ([`CompleteIndex::NEEDS_ORDERED_DEMAND`]).
-struct EntryIndex;
+/// It holds every invocation once its partition has fully migrated to vqueues
+/// and the index is Complete; until then, each partition's read scans instead,
+/// before returning anything.
+pub(crate) struct EntryIndex;
 
 impl CompleteIndex for EntryIndex {
     type Index = EntryByCreated;
-    const INTRODUCED: SemanticRestateVersion = <StoredEntryIndex as RegisteredIndex>::INTRODUCED;
-
-    /// The read merges its runs by creation time, newest first. The index keeps
-    /// each entry's full creation timestamp, whose millisecond is the
-    /// invocation's `created_at`: the read checks that for every row.
-    ///
-    /// `created_at` is never NULL: every stored invocation status has a
-    /// creation time, and the row writer always sets it (`row.rs`).
-    const ORDERING: &'static [IndexOrder<InvocationStatusColumn>] = &[IndexOrder {
-        column: InvocationStatusColumn::CreatedAt,
-        options: SortOptions {
-            descending: true,
-            nulls_first: false,
-        },
-        never_null: true,
-    }];
-
-    /// The read merges one creation hour's runs at a time, one per service
-    /// with an invocation in that hour, so pages of all services qualify, as
-    /// do pages of any number of named ones. Where the index isn't maintained, every
-    /// partition would scan and sort instead, so the planner then scans.
-    fn useful(restriction: &EntryByCreatedDomains) -> bool {
-        if !Configuration::pinned().index_reads_enabled() {
-            return false;
-        }
-        // An empty list of services selects nothing.
-        !matches!(
-            restriction.target_service_name.to_predicate(),
-            Some(ValuePredicate::In(names)) if names.is_empty()
-        )
-    }
-
-    const NEEDS_ORDERED_DEMAND: bool = true;
-
-    /// A LIMIT without an ORDER BY, such as the UI's
-    /// `WHERE target_service_name IN ('Doss') LIMIT 250`, reads the newest
-    /// matches and stops, where the query names its services or bounds the
-    /// creation time: the read visits only their runs or hours. Without either,
-    /// it would visit every service's runs, and the scan, which stops at the
-    /// LIMIT too, reads instead.
-    fn useful_unordered(restriction: &EntryByCreatedDomains) -> bool {
-        (restriction.target_service_name.to_predicate().is_some()
-            || restriction.created_at.to_predicate().is_some())
-            && Self::useful(restriction)
-    }
+    type Reader = EntryIndexRead;
 }
 
-/// The entry index `entry_by_status_created/1`, read for the invocations of
-/// some stages, statuses or outcomes. The `stage`, `effective_status`, public
-/// `status` and `completion_result` select the stages and stored statuses
-/// their entries can be in, the index's **lanes**: an effective status the
-/// pairs that make it (`failed` is Finished's `failed`), a stage all of its
-/// pairs, and each public status the pairs whose effective status tells it
-/// (`invoked` is the inbox's `ready`, `yielded` and `backing-off` and all of
-/// Running), failed invocations Finished in any stored status but Succeeded
-/// (see `EntryByStatusCreatedKey::lanes`). Each partition
-/// reads the lanes with keys, like `entry_by_created/1`, and merges them into
-/// creation order; until the index is Complete it scans instead. Its policy:
-/// the newest or oldest invocations of some statuses, of all services or a
-/// few, under the creation index's other conditions:
+/// The invocations of some stages, statuses or outcomes through
+/// `entry_by_status_created/1`, such as
 ///
 /// ```sql
 /// SELECT id FROM sys_invocation_status
@@ -173,38 +110,86 @@ impl CompleteIndex for EntryIndex {
 /// LIMIT 250
 /// ```
 ///
-/// The same holds for `effective_status = 'failed'` or `stage = 'finished'`.
-/// A condition that doesn't narrow the lanes, such as one naming every status,
-/// leaves it unused.
-struct StatusIndex;
+/// The `stage`, `effective_status`, `completed`, public `status` and
+/// `completion_result` select the stages and stored statuses their entries can
+/// be in, the index's **lanes**: an effective status the pairs that make it
+/// (`failed` is Finished's `failed`), a stage all of its pairs, `completed`
+/// all of Finished's, and each public status the pairs whose effective status
+/// tells it (`invoked` is the inbox's `ready`, `yielded` and `backing-off` and
+/// all of Running), failed invocations Finished in any stored status but
+/// Succeeded (see `EntryByStatusCreatedKey::lanes`).
+pub(crate) struct StatusIndex;
 
 impl CompleteIndex for StatusIndex {
     type Index = EntryByStatusCreated;
-    const INTRODUCED: SemanticRestateVersion = <StoredStatusIndex as RegisteredIndex>::INTRODUCED;
-    /// As [`EntryIndex::ORDERING`]: the lanes merge by creation time.
-    const ORDERING: &'static [IndexOrder<InvocationStatusColumn>] = EntryIndex::ORDERING;
-
-    fn useful(restriction: &EntryByStatusCreatedDomains) -> bool {
-        if !Configuration::pinned().index_reads_enabled() {
-            return false;
-        }
-        // An empty list of services selects nothing.
-        if let Some(ValuePredicate::In(names)) = restriction.target_service_name.to_predicate()
-            && names.is_empty()
-        {
-            return false;
-        }
-        let all = EntryByStatusCreatedKey::lanes(&Selection::All).count();
-        EntryByStatusCreatedKey::lanes(&restriction.to_selection()).count() < all
-    }
-
-    const NEEDS_ORDERED_DEMAND: bool = true;
-
-    /// The statuses always narrow the read to fewer lanes ([`Self::useful`]).
-    fn useful_unordered(restriction: &EntryByStatusCreatedDomains) -> bool {
-        Self::useful(restriction)
-    }
+    type Reader = EntryIndexRead;
 }
+
+/// The invocations of some stages, statuses or outcomes through
+/// `entry_by_status_transitioned/1`, in the order they entered their stage,
+/// such as the newest finished ones:
+///
+/// ```sql
+/// SELECT id FROM sys_invocation_status
+/// WHERE completed [AND target_service_name IN ('Counter')]
+/// ORDER BY transitioned_at DESC NULLS LAST
+/// LIMIT 50
+/// ```
+///
+/// Its lanes are [`StatusIndex`]'s.
+pub(crate) struct TransitionIndex;
+
+impl CompleteIndex for TransitionIndex {
+    type Index = EntryByStatusTransitioned;
+    type Reader = EntryIndexRead;
+}
+
+/// The invocations' reader of `entry_by_created/1` merges each creation hour's
+/// runs into creation order, and writes a covered query's rows from the keys
+/// alone (`StatusAccess::EntryIndex` with `keys_only`): the invocation's ID and
+/// partition key, its service, handler and scope, and when it was created. It
+/// skips the state mutations the index also holds, which name no invocation.
+///
+/// A keys-only read fetches no status, so it doesn't check each entry against
+/// its invocation's status, as a fetching read does: an invocation and its
+/// entry are created and deleted by the same command, with the same creation
+/// time, record and target, and it reads only a Complete index of a fully
+/// migrated partition, as the entries' keys-only reads do.
+impl ViewReader<EntryByCreated> for EntryIndexRead {
+    const MERGES: bool = true;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = true;
+}
+const _: () = check_reader::<EntryByCreated, EntryIndexRead>();
+
+/// The same reader of `entry_by_status_created/1`, which also merges the lanes
+/// it opens, and writes the lane columns of a covered query's rows from each
+/// lane's images, as a fetched row shows them for every pair that makes an
+/// effective status ([`row::append_key_row`]). In the lanes of the `unknown`
+/// sentinel, a pair no code path writes, it shows NULL in the deprecated
+/// `status` and `completion_result`, where a fetched row shows the stored
+/// ones, as it shows NULL in `effective_status`: such a row exists only
+/// outside supported operation, so no read falls back to fetching it.
+impl ViewReader<EntryByStatusCreated> for EntryIndexRead {
+    const MERGES: bool = true;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = true;
+    const SENTINEL_AS_NULL: bool = true;
+}
+const _: () = check_reader::<EntryByStatusCreated, EntryIndexRead>();
+
+/// The same reader of `entry_by_status_transitioned/1`, as of
+/// `entry_by_status_created/1`. Each key holds when its entry entered its stage
+/// rather than when it was created: a covered query's rows show the entry's
+/// `transitioned_at`, and a fetching read checks each entry against its
+/// invocation's status by its creation record alone.
+impl ViewReader<EntryByStatusTransitioned> for EntryIndexRead {
+    const MERGES: bool = true;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = true;
+    const SENTINEL_AS_NULL: bool = true;
+}
+const _: () = check_reader::<EntryByStatusTransitioned, EntryIndexRead>();
 
 impl SysInvocationStatusTable {
     pub(crate) fn create_provider(
@@ -295,7 +280,7 @@ impl ScanPartition for StatusScanner {
     }
 
     fn supports_index(&self, index: &str) -> bool {
-        index == EntryByCreated::NAME || index == EntryByStatusCreated::NAME
+        SysInvocationStatusTable::declares_index(index)
     }
 
     fn prepare_read(
@@ -324,15 +309,42 @@ impl ScanPartition for StatusScanner {
                 // The planner's choice is fixed, its order too; the restriction is
                 // derived again from the shipped predicate, and the predicate stays
                 // residual.
-                let index = if read.name() == EntryByStatusCreated::NAME {
-                    let selection =
+                // The status index's lanes are those of the predicate's
+                // alternatives, which the coordinator counted.
+                // The coordinator and the worker read the same projection, so
+                // they agree on a keys-only read.
+                let (index, keys_only) = if read.name() == EntryByStatusCreated::NAME {
+                    let restriction =
                         index_restriction::<EntryByStatusCreated>(predicate.as_slice())?
-                            .map_or(Selection::Empty, |domains| domains.to_selection());
-                    EntryIndexRead::prepare_by_status(&selection, read.direction::<StatusIndex>()?)?
+                            .unwrap_or_else(|| Selection::Empty.into());
+                    (
+                        EntryIndexRead::prepare_by_status(
+                            &restriction,
+                            read.direction::<StatusIndex>()?,
+                        )?,
+                        covers::<StatusIndex>(&projection),
+                    )
+                } else if read.name() == EntryByStatusTransitioned::NAME {
+                    let restriction =
+                        index_restriction::<EntryByStatusTransitioned>(predicate.as_slice())?
+                            .unwrap_or_else(|| Selection::Empty.into());
+                    (
+                        EntryIndexRead::prepare_by_status_transitioned(
+                            &restriction,
+                            read.direction::<TransitionIndex>()?,
+                        )?,
+                        covers::<TransitionIndex>(&projection),
+                    )
                 } else {
-                    let selection = index_restriction::<EntryByCreated>(predicate.as_slice())?
-                        .map_or(Selection::Empty, |domains| domains.to_selection());
-                    EntryIndexRead::prepare(&selection, read.direction::<EntryIndex>()?)?
+                    let restriction = index_restriction::<EntryByCreated>(predicate.as_slice())?
+                        .unwrap_or_else(|| Selection::Empty.into());
+                    (
+                        EntryIndexRead::prepare(
+                            restriction.union(),
+                            read.direction::<EntryIndex>()?,
+                        )?,
+                        covers::<EntryIndex>(&projection),
+                    )
                 };
                 // An entry of another partition key is skipped before its status
                 // is fetched.
@@ -341,6 +353,7 @@ impl ScanPartition for StatusScanner {
                 StatusAccess::EntryIndex {
                     index: Arc::new(index),
                     fallback: scan()?,
+                    keys_only,
                 }
             }
             PrimaryRead::MultiGet(keys) => {
@@ -382,6 +395,9 @@ enum StatusAccess {
         index: Arc<EntryIndexRead>,
         #[debug(skip)]
         fallback: Arc<KeySelection<InvocationStatusKey>>,
+        /// Whether the query reads only columns the index's keys hold: then
+        /// the read writes them from the keys alone, fetching no status.
+        keys_only: bool,
     },
 }
 
@@ -490,7 +506,11 @@ impl StatusRead {
                     }
                     InvocationStatusScan::Ids(keys.iter().copied().collect())
                 }
-                StatusAccess::EntryIndex { index, fallback } => {
+                StatusAccess::EntryIndex {
+                    index,
+                    fallback,
+                    keys_only,
+                } => {
                     // Why a read scanned, and how much of the index a read
                     // examined: the runs it merged and the keys it went through.
                     let (not_migrated, not_complete, too_many_runs) = (
@@ -500,35 +520,68 @@ impl StatusRead {
                     );
                     let runs = metrics.counter("entry_index_runs");
                     let examined = metrics.counter("entry_index_keys_examined");
+                    let execution = Arc::new(EntryIndexExecution::new(
+                        memory,
+                        move |path| {
+                            match path {
+                                EntryIndexPath::Index { runs: merged } => {
+                                    index_reads.add(1);
+                                    runs.add(merged);
+                                }
+                                EntryIndexPath::Scan(reason) => {
+                                    index_scans.add(1);
+                                    match reason {
+                                        ScanReason::NotMigrated => not_migrated.add(1),
+                                        ScanReason::NotComplete => not_complete.add(1),
+                                        ScanReason::TooManyRuns => too_many_runs.add(1),
+                                    }
+                                }
+                            }
+                            if let Some(chosen) = chosen {
+                                let _ = chosen.send(path);
+                            }
+                        },
+                        move |statuses, keys| {
+                            index_statuses.add(statuses);
+                            examined.add(usize::try_from(keys).unwrap_or(usize::MAX));
+                        },
+                    ));
+                    if keys_only {
+                        // The keys alone, or the fallback's statuses with the
+                        // entries the projection reads.
+                        let entries = row::reads_entries(&projection);
+                        return scan_rows_into::<InvocationKeyRecords, InvocationStatus, _>(
+                            store,
+                            &executor,
+                            Arc::new(InvocationKeyScan {
+                                index,
+                                fallback,
+                                execution,
+                                entries,
+                            }),
+                            BatchSink::new(
+                                Batches::<InvocationStatus>::new(
+                                    projection,
+                                    batch_size,
+                                    limit,
+                                    metrics.elapsed_compute,
+                                ),
+                                tx.clone(),
+                            ),
+                            |record, batches: &mut Batches<InvocationStatus>| match record {
+                                InvocationKeyRecord::Key(key) => append_key(batches, &key),
+                                InvocationKeyRecord::Status(id, status, entry) => {
+                                    append_status(batches, id, &status, entry)
+                                }
+                            },
+                        )
+                        .await;
+                    }
                     InvocationStatusScan::EntryIndex {
                         index,
                         fallback,
-                        execution: Arc::new(EntryIndexExecution::new(
-                            memory,
-                            move |path| {
-                                match path {
-                                    EntryIndexPath::Index { runs: merged } => {
-                                        index_reads.add(1);
-                                        runs.add(merged);
-                                    }
-                                    EntryIndexPath::Scan(reason) => {
-                                        index_scans.add(1);
-                                        match reason {
-                                            ScanReason::NotMigrated => not_migrated.add(1),
-                                            ScanReason::NotComplete => not_complete.add(1),
-                                            ScanReason::TooManyRuns => too_many_runs.add(1),
-                                        }
-                                    }
-                                }
-                                if let Some(chosen) = chosen {
-                                    let _ = chosen.send(path);
-                                }
-                            },
-                            move |statuses, keys| {
-                                index_statuses.add(statuses);
-                                examined.add(usize::try_from(keys).unwrap_or(usize::MAX));
-                            },
-                        )),
+                        execution,
+                        transitions: row::reads_transitions(&projection),
                     }
                 }
             };
@@ -570,6 +623,20 @@ impl StatusRead {
         });
         Ok(stream.build())
     }
+}
+
+fn append_key(
+    batches: &mut Batches<InvocationStatus>,
+    key: &InvocationKeyRow<'_>,
+) -> restate_storage_api::Result<()> {
+    batches.set_record(&key.id);
+    if let ControlFlow::Break(result) = batches.append_with(|builder| {
+        row::append_key_row(builder, key);
+        Ok(())
+    }) {
+        result?;
+    }
+    Ok(())
 }
 
 fn append_status(

@@ -15,7 +15,7 @@ use restate_clock::{UniqueTimestamp, time::MillisSinceEpoch};
 use restate_limiter::{Level, LimitKey};
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_storage_api::invocation_status_table::{
-    InFlightInvocationMetadata, InvocationStatus, WriteInvocationStatusTable,
+    InFlightInvocationMetadata, InvocationStatus, StatusTimestamps, WriteInvocationStatusTable,
 };
 use restate_storage_api::journal_events::{EventView, WriteJournalEventsTable};
 use restate_storage_api::journal_table::{JournalEntry, WriteJournalTable};
@@ -25,6 +25,7 @@ use restate_storage_api::vqueue_table::{
     EntryContext, EntryKey, EntryMetadata, EntryStateRef, EntryValue, Stage, Status,
     WriteVQueueTable, stats::EntryStatistics,
 };
+use restate_types::config::Configuration;
 use restate_types::identifiers::{InvocationId, InvocationUuid, PartitionKey, WithPartitionKey};
 use restate_types::journal::CompletionResult;
 use restate_types::journal_events::raw::RawEvent;
@@ -285,17 +286,26 @@ async fn cross_schema_fixture_with(
     for mut store in fixture.stores.iter().cloned() {
         let range = store.partition_key_range();
         let start = range.start();
+        let partition = u64::from(u16::from(store.partition_id()));
         let mut tx = store.transaction();
-        // Three unscoped invocations, two of them in flight, and one scoped one.
+        // Three unscoped invocations, two of them in flight, and one scoped one,
+        // created in that order, partition by partition: partition 7 holds the
+        // four newest.
+        let created = |n: u64| {
+            let mut invocation = InFlightInvocationMetadata::mock();
+            invocation.timestamps =
+                StatusTimestamps::init(MillisSinceEpoch::new(now.as_u64() + 4 * partition + n));
+            invocation
+        };
         for n in 0..3 {
             tx.put_invocation_status(
                 &InvocationId::from_parts(start + n, InvocationUuid::from_u128(n.into())),
-                &InvocationStatus::Invoked(InFlightInvocationMetadata::mock()),
+                &InvocationStatus::Invoked(created(n)),
             )
             .unwrap();
         }
         let scope = scope_in(range);
-        let mut scoped = InFlightInvocationMetadata::mock();
+        let mut scoped = created(3);
         scoped.invocation_target = scoped.invocation_target.with_scope(Some(scope.clone()));
         tx.put_invocation_status(
             &InvocationId::from_parts(scope.partition_key(), InvocationUuid::from_u128(9)),
@@ -563,7 +573,8 @@ async fn count_with_selectors(
     array_value_to_string(batches[0].column(0), 0).unwrap()
 }
 
-/// Case name, selectors, query prefix, expected value, admissions, combined captures.
+/// Case name, selectors, query with its JOIN condition as `{on}`, expected value,
+/// admissions, combined captures.
 type TopologyCase<'a> = (
     &'a str,
     &'a dyn Fn() -> (Reread, Reread),
@@ -573,6 +584,11 @@ type TopologyCase<'a> = (
     usize,
 );
 
+/// Each input reads the partitions of its own source, and a JOIN of both reads
+/// only those where it can produce rows: for an inner or semi JOIN, those of both
+/// inputs, for a LEFT or anti JOIN the left input's, for a FULL JOIN either's.
+/// Every row matches the same query without a shard-local JOIN, and a boundary
+/// that moved between the inputs' reads keeps ordinary execution.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_inputs_keep_their_sources_and_require_consistent_topologies() {
     let (fixture, captures) = cross_schema_fixture().await;
@@ -606,18 +622,48 @@ async fn join_inputs_keep_their_sources_and_require_consistent_topologies() {
         let selector = Reread::new(first, then);
         (selector.clone(), selector)
     };
-    let inner = "SELECT COUNT(*) FROM sys_invocation_status s JOIN sys_invocation_state l";
-    let outer = "SELECT COUNT(*) FROM sys_invocation_status s LEFT JOIN sys_invocation_state l";
+    // Every partition holds four invocations, two of them with invocation state.
+    let inner = "SELECT COUNT(*) FROM sys_invocation_status s JOIN sys_invocation_state l ON {on}";
+    let outer =
+        "SELECT COUNT(*) FROM sys_invocation_status s LEFT JOIN sys_invocation_state l ON {on}";
+    let full =
+        "SELECT COUNT(*) FROM sys_invocation_status s FULL JOIN sys_invocation_state l ON {on}";
+    let exists = |not: &str| {
+        format!(
+            "SELECT COUNT(*) FROM sys_invocation_status s WHERE {not} EXISTS \
+             (SELECT 1 FROM sys_invocation_state l WHERE {{on}})"
+        )
+    };
+    let (semi, anti) = (exists(""), exists("NOT"));
+    // The object page's shape: the semi JOIN's subquery limits itself to one
+    // partition, and one invocation state, by its own condition.
+    let key = all.0[2].1.key_range.start();
+    let semi_on_key = format!(
+        "SELECT COUNT(*) FROM sys_invocation_status s WHERE EXISTS \
+         (SELECT 1 FROM sys_invocation_state l WHERE {{on}} AND l.partition_key = {key})"
+    );
     #[rustfmt::skip]
-    let cases: [TopologyCase; 7] = [
+    let cases: [TopologyCase; 13] = [
         // Disjoint sources stay disjoint: no partition borrows the other's universe.
-        ("disjoint", &|| fixed(only(0..=0), only(7..=7)), inner, "0", 2, 0),
-        ("disjoint", &|| fixed(only(0..=0), only(7..=7)), outer, "4", 2, 0),
-        // A source restricted to a subset reads only its own partitions.
-        ("subset", &|| fixed(all.clone(), only(0..=3)), inner, "8", 8, 4),
+        // An inner JOIN reads nothing then, and a LEFT JOIN the left input's.
+        ("disjoint", &|| fixed(only(0..=0), only(7..=7)), inner, "0", 0, 0),
+        ("disjoint", &|| fixed(only(0..=0), only(7..=7)), outer, "4", 1, 0),
+        // A source restricted to a subset limits an inner JOIN to its partitions,
+        // and a LEFT JOIN where it is the right input reads every left partition.
+        ("subset", &|| fixed(all.clone(), only(0..=3)), inner, "8", 4, 4),
         ("subset", &|| fixed(all.clone(), only(0..=3)), outer, "32", 8, 4),
+        // A subquery of one partition, by its source or by its own condition: a
+        // semi JOIN reads only that partition, an anti JOIN every left partition.
+        ("one", &|| fixed(all.clone(), only(2..=2)), &semi, "2", 1, 1),
+        ("condition", &|| fixed(all.clone(), all.clone()), &semi_on_key, "1", 1, 1),
+        ("one", &|| fixed(all.clone(), only(2..=2)), &anti, "30", 8, 1),
+        // A LEFT JOIN whose left input is restricted reads only its partitions.
+        ("left one", &|| fixed(only(2..=2), all.clone()), outer, "4", 1, 1),
+        // A FULL JOIN reads either input's partitions: 2 and 3 have both.
+        ("overlap", &|| fixed(only(0..=3), only(2..=5)), full, "20", 6, 2),
+        ("overlap", &|| fixed(only(0..=3), only(2..=5)), inner, "4", 2, 2),
         // A later read without a partition still agrees on every shared range.
-        ("shrunk", &|| shared(all.clone(), only(0..=6)), inner, "14", 8, 7),
+        ("shrunk", &|| shared(all.clone(), only(0..=6)), inner, "14", 7, 7),
         // A boundary that moved between the two reads keeps ordinary execution.
         ("split", &|| shared(all.clone(), split.clone()), inner, "16", 16, 0),
         ("split", &|| shared(all.clone(), split.clone()), outer, "32", 16, 0),
@@ -625,13 +671,14 @@ async fn join_inputs_keep_their_sources_and_require_consistent_topologies() {
     for (case, selectors, query, expected, admissions, combined) in cases {
         captures.lock().clear();
         let actual =
-            count_with_selectors(&fixture, selectors(), &format!("{query} ON s.id = l.id")).await;
+            count_with_selectors(&fixture, selectors(), &query.replace("{on}", "s.id = l.id"))
+                .await;
         let observed = requirements(&captures);
         captures.lock().clear();
         let control = count_with_selectors(
             &fixture,
             selectors(),
-            &format!("{query} ON trim(s.id) = l.id"),
+            &query.replace("{on}", "trim(s.id) = l.id"),
         )
         .await;
         assert_eq!(
@@ -751,11 +798,13 @@ impl Scan for FlakyNodeRows {
 
 /// Sorted rows, with columns joined by `|`, and sorted warned nodes.
 async fn rows_and_warnings(session: &dyn QuerySession, sql: &str) -> (Vec<String>, Vec<String>) {
-    let (rows, warned, _) = rows_of_execution(session, sql).await;
+    let (mut rows, warned, _) = rows_of_execution(session, sql).await;
+    rows.sort();
     (rows, warned)
 }
 
-/// [`rows_and_warnings`], with the execution that produced them.
+/// [`rows_and_warnings`], with the rows in the order the query returned them,
+/// and the execution that produced them.
 async fn rows_of_execution(
     session: &dyn QuerySession,
     sql: &str,
@@ -764,7 +813,7 @@ async fn rows_of_execution(
     let execution = (result.metadata.session_id.clone(), result.metadata.query_ts);
     let diagnostics = result.diagnostics;
     let batches = result.stream.try_collect::<Vec<_>>().await.unwrap();
-    let mut rows: Vec<_> = batches
+    let rows: Vec<_> = batches
         .iter()
         .flat_map(|batch| {
             (0..batch.num_rows()).map(|row| {
@@ -777,7 +826,6 @@ async fn rows_of_execution(
             })
         })
         .collect();
-    rows.sort();
     let mut warned: Vec<_> = diagnostics
         .warnings()
         .iter()
@@ -886,6 +934,20 @@ async fn node_sharding_columns_join_per_node_and_drop_failed_nodes() {
         );
         assert_eq!(fixture.tasks.lock().len() - before, tasks, "{sql}");
     }
+    // A sorted page: each node's task keeps its own newest rows of `a`, beneath
+    // the JOIN, and the sort above all tasks picks the newest 2.
+    let before = fixture.tasks.lock().len();
+    assert_eq!(
+        rows_of_execution(
+            session.as_ref(),
+            "SELECT a.gen_node_id FROM nodes a LEFT JOIN nodes b ON a.plain_node_id = b.plain_node_id \
+             ORDER BY a.gen_node_id DESC LIMIT 2",
+        )
+        .await
+        .0,
+        strings(&["N3:1", "N2:1"]),
+    );
+    assert_eq!(fixture.tasks.lock().len() - before, 3);
     // A failed node drops its joined rows rather than NULL-extending the left side.
     assert_eq!(
         rows_and_warnings(
@@ -931,16 +993,25 @@ async fn node_sharding_columns_join_per_node_and_drop_failed_nodes() {
     );
 }
 
+/// The rows a query may return: any of these, or exactly these, in this order.
+enum Valid<'a> {
+    Among(&'a [String]),
+    Exactly(Vec<String>),
+}
+
 /// Query, row count, rows it may return, and admissions when shard-local.
 type LimitCase<'a> = (
     String,
     usize,
-    Option<&'a [String]>,
+    Option<Valid<'a>>,
     Option<std::ops::RangeInclusive<usize>>,
 );
 
+/// Bounds above an outer JOIN keep it shard-local when its preserved rows give
+/// enough: any `n` rows of a LIMIT, or the first `n` rows of a sort whose copy on
+/// the preserved side each partition then applies to its own rows.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
-async fn limits_keep_joins_shard_local_when_any_preserved_rows_suffice() {
+async fn limits_keep_joins_shard_local_when_the_preserved_rows_suffice() {
     // One admission of the RIGHT JOIN is recorded late, during the next case, as
     // a query that stops early can leave admissions in flight. Each case counts
     // only its own execution's admissions.
@@ -963,23 +1034,63 @@ async fn limits_keep_joins_shard_local_when_any_preserved_rows_suffice() {
         "SELECT s.id, l.id FROM sys_invocation_status s JOIN sys_invocation_state l ON s.id = l.id";
     let view = "SELECT id, status FROM sys_invocation";
     let (all_left, all_inner, all_view) = (rows(left).await, rows(inner).await, rows(view).await);
+    let among = |rows| Some(Valid::Among(rows));
     #[rustfmt::skip]
-    let cases: [LimitCase; 7] = [
+    let mut cases: Vec<LimitCase> = vec![
         // Any 3 preserved rows give 3 rows: each owner opens at most one partition
         // of 4, and an owner that starts after the limit is met opens none.
-        (format!("{left} LIMIT 3"), 3, Some(&all_left), Some(1..=3)),
+        (format!("{left} LIMIT 3"), 3, among(&all_left), Some(1..=3)),
         ("SELECT l.id, s.id FROM sys_invocation_state l RIGHT JOIN sys_invocation_status s ON l.id = s.id LIMIT 3".to_owned(), 3, None, Some(1..=3)),
-        (format!("{view} LIMIT 3"), 3, Some(&all_view), Some(1..=3)),
+        (format!("{view} LIMIT 3"), 3, among(&all_view), Some(1..=3)),
         // An OFFSET needs its skipped rows too.
-        (format!("{left} LIMIT 3 OFFSET 30"), 2, Some(&all_left), Some(8..=8)),
+        (format!("{left} LIMIT 3 OFFSET 30"), 2, among(&all_left), Some(8..=8)),
         // Inner JOINs bound no input; an owner stops once it produced 3 rows, which
         // takes two partitions of 2.
-        (format!("{inner} LIMIT 3"), 3, Some(&all_inner), Some(2..=6)),
+        (format!("{inner} LIMIT 3"), 3, among(&all_inner), Some(2..=6)),
         // A smaller bound on the preserved side selects rows globally.
-        ("SELECT s.id, l.id FROM (SELECT id FROM sys_invocation_status LIMIT 1) s LEFT JOIN sys_invocation_state l ON s.id = l.id LIMIT 3".to_owned(), 1, Some(&all_left), None),
+        ("SELECT s.id, l.id FROM (SELECT id FROM sys_invocation_status LIMIT 1) s LEFT JOIN sys_invocation_state l ON s.id = l.id LIMIT 3".to_owned(), 1, among(&all_left), None),
         // So does any bound on the other side.
         ("SELECT s.id, l.id FROM sys_invocation_status s LEFT JOIN (SELECT id FROM sys_invocation_state LIMIT 1) l ON s.id = l.id LIMIT 3".to_owned(), 3, None, None),
+        // A sort without a LIMIT reads every row.
+        (format!("{left} ORDER BY s.created_at DESC"), 32, among(&all_left), Some(8..=8)),
     ];
+    // The first rows of a sort, `ORDER BY … LIMIT n OFFSET k`: DataFusion copies
+    // the sort onto the preserved side when its order reads only that side. Each
+    // partition keeps its own first `n + k` then, and the sort above all of them
+    // needs every partition: each is admitted once, for both inputs. The rows are
+    // the first of the same query without its LIMIT.
+    let preserved = |bound: &str| {
+        format!(
+            "SELECT s.id, l.id FROM (SELECT id, created_at FROM sys_invocation_status {bound}) s \
+             LEFT JOIN sys_invocation_state l ON s.id = l.id ORDER BY s.created_at DESC"
+        )
+    };
+    #[rustfmt::skip]
+    let sorted = [
+        // The UI's page of the view, whose JOIN is a RIGHT one, and a LEFT JOIN.
+        // Partition 7 holds the newest three invocations; with the OFFSET, the
+        // last comes from partition 6.
+        (format!("{view} ORDER BY created_at DESC"), 3, 0, true),
+        (format!("{left} ORDER BY s.created_at DESC"), 3, 0, true),
+        (format!("{left} ORDER BY s.created_at DESC"), 3, 2, true),
+        // Without a copy, as before: an inner JOIN, an order on the other side.
+        (format!("{inner} ORDER BY s.created_at DESC"), 3, 0, true),
+        (format!("{left} ORDER BY l.id DESC NULLS LAST, s.id"), 3, 0, true),
+        // A bound of the preserved input's own still selects rows globally: a sort
+        // that keeps fewer rows than the enclosing one needs, or an OFFSET.
+        (preserved("ORDER BY created_at DESC LIMIT 1"), 3, 0, false),
+        (preserved("ORDER BY created_at DESC LIMIT 3 OFFSET 2"), 3, 0, false),
+    ];
+    for (sql, limit, offset, local) in sorted {
+        let all = rows_of_execution(session.as_ref(), &sql).await.0;
+        let first: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
+        let sql = match offset {
+            0 => format!("{sql} LIMIT {limit}"),
+            offset => format!("{sql} LIMIT {limit} OFFSET {offset}"),
+        };
+        let admissions = local.then_some(8..=8);
+        cases.push((sql, first.len(), Some(Valid::Exactly(first)), admissions));
+    }
     let delayed_into = format!("{view} LIMIT 3");
     let mut delayed_from = None;
     for (sql, expected, valid, admissions) in cases {
@@ -1006,11 +1117,13 @@ async fn limits_keep_joins_shard_local_when_any_preserved_rows_suffice() {
             delayed_from = Some(execution);
         }
         assert_eq!(actual.len(), expected, "{sql}: {actual:?}");
-        if let Some(valid) = valid {
-            assert!(
+        match valid {
+            Some(Valid::Among(valid)) => assert!(
                 actual.iter().all(|row| valid.contains(row)),
                 "{sql}: {actual:?}"
-            );
+            ),
+            Some(Valid::Exactly(valid)) => assert_eq!(actual, valid, "{sql}"),
+            None => {}
         }
         let combined = observed
             .iter()
@@ -1025,6 +1138,33 @@ async fn limits_keep_joins_shard_local_when_any_preserved_rows_suffice() {
             None => assert_eq!(combined, 0, "{sql}: {observed:?}"),
         }
     }
+    // A partition read runs its JOIN once per partition, and the copy of the sort
+    // right above the preserved read keeps that partition's first 3 rows.
+    for sql in [
+        format!("{view} ORDER BY created_at DESC LIMIT 3"),
+        format!("{left} ORDER BY s.created_at DESC LIMIT 3"),
+    ] {
+        let plan = rows_of_execution(session.as_ref(), &format!("EXPLAIN {sql}"))
+            .await
+            .0
+            .into_iter()
+            .find_map(|row| row.strip_prefix("physical_plan|").map(str::to_owned))
+            .unwrap();
+        let lines: Vec<&str> = plan.lines().collect();
+        let reads: Vec<_> = (0..lines.len())
+            .filter(|&at| lines[at].contains("TableScanExec: table=sys_invocation_status"))
+            .collect();
+        assert_eq!(reads.len(), 3, "one per owner: {plan}");
+        for at in reads {
+            let ancestors = ancestors(&lines, at);
+            assert!(
+                ancestors[0].contains("SortExec: TopK(fetch=3)")
+                    && is_join(ancestors[1])
+                    && ancestors[2].contains("PartitionReadExec"),
+                "{sql}: {plan}"
+            );
+        }
+    }
 }
 
 /// Operators below the partition reads, as a shard-local JOIN places them,
@@ -1034,11 +1174,12 @@ async fn limits_keep_joins_shard_local_when_any_preserved_rows_suffice() {
 /// query's filter rejects. Under EXPLAIN ANALYZE, with one lane per owner,
 /// which runs each partition's copy in turn, and with a lane per partition,
 /// each owner's stage shows exactly its own partitions' counts, every copy
-/// merged once: its scan read
-/// every status, its filter kept the qualifying ones, and its join output the
-/// joined ones. Each stage is the one task its owner installed for this query,
-/// every task completes, and no metric shows as missing, partial, ambiguous or
-/// truncated.
+/// merged once: its scan read every status, its filter kept the qualifying
+/// ones, and its LEFT JOIN output each of those once. (A LEFT JOIN, because it
+/// reads all of its left side; an inner sort-merge join stops reading once the
+/// other side has no more rows.) Each stage is the one task its owner installed
+/// for this query, every task completes, and no metric shows as missing,
+/// partial, ambiguous or truncated.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
 async fn operators_below_the_partition_reads_report_every_copy() {
     let (mut fixture, captures) = cross_schema_fixture().await;
@@ -1076,7 +1217,7 @@ async fn operators_below_the_partition_reads_report_every_copy() {
         let counts = expected.entry(owner(partition)).or_default();
         counts[0] += scanned;
         counts[1] += scanned - usize::from(rejected);
-        counts[2] += 2 - usize::from(rejected);
+        counts[2] += scanned - usize::from(rejected);
     }
     assert_eq!(expected.len(), 3);
     // One lane per owner, which runs a fresh copy for each of its partitions
@@ -1109,7 +1250,7 @@ async fn operators_below_the_partition_reads_report_every_copy() {
                 .collect::<Vec<_>>();
             (metadata, lines)
         };
-        let join = "FROM sys_invocation_status s JOIN sys_invocation_state l ON s.id = l.id \
+        let join = "FROM sys_invocation_status s LEFT JOIN sys_invocation_state l ON s.id = l.id \
         WHERE upper(s.target_service_name) <> 'DROP'";
         let sql = format!("EXPLAIN ANALYZE SELECT s.id {join}");
         let (metadata, lines) = text(&sql).await;
@@ -1302,16 +1443,12 @@ fn union_in_shard_join(plan: &str) -> bool {
         })
 }
 
-/// A JOIN input that unions a table's layouts, the journal's V1 and V2 tables, is
-/// shard-local when its column is the same sharding column in every layout: each
-/// shard reads both layouts' share of its partitions. Its rows are the global
-/// JOIN's. Each partition's first invocation has three entries in the V2 layout,
-/// and its second invocation two in the V1 layout; at the first one's partition
-/// key, two invocations without a status have entries too, one in each layout,
-/// so that the layouts' rows interleave under one key.
-#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unions_of_a_tables_layouts_join_shard_locally() {
-    let (fixture, _captures) = cross_schema_fixture().await;
+/// Journal entries for [`cross_schema_fixture`]'s partitions: each partition's
+/// first invocation has three entries in the V2 layout, and its second
+/// invocation two in the V1 layout; at the first one's partition key, two
+/// invocations without a status have entries too, one in each layout, so that
+/// the layouts' rows interleave under one key.
+async fn put_journals<N: NetworkSender>(fixture: &MultiFixture<N>) {
     let now = MillisSinceEpoch::new(1_744_010_000_000);
     for mut store in fixture.stores.iter().cloned() {
         let start = store.partition_key_range().start();
@@ -1342,6 +1479,16 @@ async fn unions_of_a_tables_layouts_join_shard_locally() {
         }
         tx.commit().await.unwrap();
     }
+}
+
+/// A JOIN input that unions a table's layouts, the journal's V1 and V2 tables, is
+/// shard-local when its column is the same sharding column in every layout: each
+/// shard reads both layouts' share of its partitions. Its rows are the global
+/// JOIN's, over the entries of [`put_journals`].
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unions_of_a_tables_layouts_join_shard_locally() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    put_journals(&fixture).await;
     let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
     env.register_tables(UserTables::new(
         fixture.partitions.clone(),
@@ -1755,4 +1902,494 @@ async fn id_joins_merge_on_native_orders() {
             "same_rows_as_hashed: {merged}"
         );
     }
+}
+
+/// A shard-local hash join publishes its build keys as a dynamic filter, and
+/// the probe side's source of the same partition reads it. Each partition's
+/// copy of the template has its own filter: with several copies running at
+/// once, a shared one would drop a partition's matches by another partition's
+/// keys, and the page would show NULL where an entry exists. The probe source
+/// reads the keys by primary key, once the join has published them, instead of
+/// scanning its partition. With `disable-dynamic-filters`, the probe source
+/// takes none, and the page is the same.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_filters_stay_within_each_partition() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    // Several lanes per owner, and batches of one row, so copies interleave.
+    let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
+    env.register_tables(UserTables::new(
+        fixture.partitions.clone(),
+        fixture.scanners.clone(),
+    ))
+    .await
+    .unwrap();
+    let engine = DataFusionQueryEngine::from_env(env, None);
+    let session = engine.create_session(SessionOptions::default()).unwrap();
+    const PAGE: &str = "SELECT s.id, e.stage FROM sys_invocation_status s \
+         LEFT JOIN sys_vqueue_entry_status e ON s.id = e.entry_id \
+         ORDER BY s.created_at DESC, s.id";
+    // Every row, merged on ID order without a filter; the page is its first 20.
+    let (all, ..) = rows_of_execution(session.as_ref(), PAGE).await;
+    assert_eq!(all.len(), 32);
+    assert_eq!(all.iter().filter(|row| !row.ends_with('|')).count(), 8);
+    let page = format!("{PAGE} LIMIT 20");
+    let plan = rows_of_execution(session.as_ref(), &format!("EXPLAIN {page}"))
+        .await
+        .0
+        .join("\n");
+    let probe = plan
+        .lines()
+        .find(|line| line.contains("table=sys_vqueue_entry_status"))
+        .unwrap_or_else(|| panic!("a probe read: {plan}"));
+    assert!(plan.contains("HashJoinExec"), "{plan}");
+    assert!(probe.contains("dynamic_filters=1"), "{plan}");
+    for _ in 0..10 {
+        assert_eq!(
+            rows_of_execution(session.as_ref(), &page).await.0,
+            all[..20],
+            "{page}"
+        );
+    }
+    // Every partition's probe source reads its build keys, all of its 4
+    // statuses, by key, and finds the 8 entries.
+    let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {page}"))
+        .await
+        .0
+        .join("\n");
+    let probes: Vec<_> = analyzed
+        .lines()
+        .filter(|line| line.contains("TableScanExec: table=sys_vqueue_entry_status"))
+        .collect();
+    let total = |name: &str| -> u64 {
+        probes
+            .iter()
+            .map(|line| {
+                let start = line.find(&format!("{name}=")).expect(name) + name.len() + 1;
+                let digits: String = line[start..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse::<u64>().unwrap()
+            })
+            .sum()
+    };
+    assert_eq!(total("dynamic_lookups"), 8, "{analyzed}");
+    assert_eq!(total("requested_keys"), 32, "{analyzed}");
+    assert_eq!(total("read_rows"), 8, "{analyzed}");
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.admin.query_engine.disable_dynamic_filters = true;
+    Configuration::set(config.clone());
+    let plan = rows_of_execution(session.as_ref(), &format!("EXPLAIN {page}"))
+        .await
+        .0
+        .join("\n");
+    assert!(plan.contains("HashJoinExec"), "{plan}");
+    assert!(!plan.contains("dynamic_filters="), "{plan}");
+    assert_eq!(
+        rows_of_execution(session.as_ref(), &page).await.0,
+        all[..20],
+        "{page}"
+    );
+    config.admin.query_engine.disable_dynamic_filters = false;
+    Configuration::set(config);
+}
+
+/// A join on the coordinator, which a subquery's LIMIT forces, relays its
+/// build keys to the owners: each owner's source reads them by key once the
+/// join has its build side, instead of every entry. With
+/// `disable-dynamic-filters`, nothing is relayed, and the rows are the same.
+///
+/// A relayed filter can reach sources that read its column at different
+/// positions, here `scope` through both sides of a join on it: each must
+/// evaluate it on its own columns.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coordinator_joins_relay_their_keys_to_the_owners() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
+    env.register_tables(UserTables::new(
+        fixture.partitions.clone(),
+        fixture.scanners.clone(),
+    ))
+    .await
+    .unwrap();
+    let engine = DataFusionQueryEngine::from_env(env, None);
+    let session = engine.create_session(SessionOptions::default()).unwrap();
+    const QUERY: &str = "SELECT e.entry_id, e.stage FROM sys_vqueue_entry_status e \
+         WHERE e.entry_id IN (SELECT e2.entry_id FROM sys_vqueue_entry_status e2 \
+         ORDER BY e2.entry_id LIMIT 3)";
+    const SCOPES: &str = "SELECT a.partition_key, a.id, b.scope \
+         FROM sys_invocation_status a JOIN sys_invocation_status b ON a.scope = b.scope \
+         WHERE a.scope IN (SELECT scope FROM sys_invocation_status \
+         WHERE scope IS NOT NULL ORDER BY scope LIMIT 3) ORDER BY a.id";
+    // The keys each owner's source read by key, at run time.
+    let keyed = || -> usize {
+        fixture
+            .reads
+            .lock()
+            .accesses
+            .iter()
+            .map(|(_, access)| match access {
+                PrimaryRead::MultiGet(keys) => keys.len(),
+                _ => 0,
+            })
+            .sum()
+    };
+    let explain = async || {
+        rows_of_execution(session.as_ref(), &format!("EXPLAIN {QUERY}"))
+            .await
+            .0
+            .join("\n")
+    };
+    let plan = explain().await;
+    assert!(plan.contains("RelayFiltersExec"), "{plan}");
+    let before = keyed();
+    let (rows, _) = rows_and_warnings(session.as_ref(), QUERY).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(keyed() - before, 3, "{plan}");
+    // The owners' reports describe their stages: the sources show how many
+    // filters they read, not the filters' state, which only the owners see
+    // complete.
+    let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {QUERY}"))
+        .await
+        .0
+        .join("\n");
+    assert!(!analyzed.contains("metrics_shape_mismatch"), "{analyzed}");
+    let lookups: usize = analyzed
+        .lines()
+        .filter_map(|line| line.split("dynamic_lookups=").nth(1))
+        .map(|rest| {
+            rest.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse::<usize>()
+                .unwrap()
+        })
+        .sum();
+    assert!(lookups > 0, "{analyzed}");
+    let (scopes, _) = rows_and_warnings(session.as_ref(), SCOPES).await;
+    assert!(!scopes.is_empty());
+
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.admin.query_engine.disable_dynamic_filters = true;
+    Configuration::set(config.clone());
+    let plan = explain().await;
+    assert!(!plan.contains("RelayFiltersExec"), "{plan}");
+    let before = keyed();
+    assert_eq!(rows_and_warnings(session.as_ref(), QUERY).await.0, rows);
+    assert_eq!(keyed(), before, "{plan}");
+    assert_eq!(rows_and_warnings(session.as_ref(), SCOPES).await.0, scopes);
+    config.admin.query_engine.disable_dynamic_filters = false;
+    Configuration::set(config);
+}
+
+/// Dynamic filters never change a query's rows. Each query runs with them off,
+/// which is the reference, and must return the same rows with them on, twice,
+/// with several lanes per owner and one-row batches so that partition copies
+/// interleave, and once with key lists of at most 2 values, so that larger
+/// build sides publish a hash lookup instead, of which only the bounds reach
+/// the sources. The queries cover the join shapes: kept rows on either or both
+/// sides, semi and anti joins, keys of two columns, computed and nullable keys,
+/// empty build sides, two filters on one source, a view, and joins on the
+/// coordinator whose filters are relayed. With them off, no source reads a
+/// filter and nothing is relayed; with them on, the shapes they serve do.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dynamic_filters_never_change_a_querys_rows() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
+    env.register_tables(UserTables::new(
+        fixture.partitions.clone(),
+        fixture.scanners.clone(),
+    ))
+    .await
+    .unwrap();
+    let engine = DataFusionQueryEngine::from_env(env, None);
+    let session = engine.create_session(SessionOptions::default()).unwrap();
+    let small_lists = engine
+        .create_session(SessionOptions {
+            allow_statements: true,
+            ..Default::default()
+        })
+        .unwrap();
+    rows_of_execution(
+        small_lists.as_ref(),
+        "SET datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values = 2",
+    )
+    .await;
+    const STATUS_ENTRY: &str =
+        "sys_invocation_status s {} sys_vqueue_entry_status e ON s.id = e.entry_id";
+    let none = "TIMESTAMP '2000-01-01T00:00:00Z'";
+    // (query, whether a source reads a filter with them on). Joins on IDs alone
+    // merge on their native order, and a merge join publishes no filter.
+    let cases: Vec<(String, bool)> = vec![
+        (
+            format!(
+                "SELECT s.id, e.stage FROM {} ORDER BY s.created_at DESC, s.id LIMIT 20",
+                STATUS_ENTRY.replace("{}", "LEFT JOIN")
+            ),
+            true,
+        ),
+        (
+            format!(
+                "SELECT s.id, e.stage FROM {} ORDER BY s.id LIMIT 5",
+                STATUS_ENTRY.replace("{}", "LEFT JOIN")
+            ),
+            true,
+        ),
+        (
+            format!(
+                "SELECT s.id, e.stage FROM {}",
+                STATUS_ENTRY.replace("{}", "JOIN")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "SELECT s.id, e.entry_id FROM {}",
+                STATUS_ENTRY.replace("{}", "RIGHT JOIN")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "SELECT s.id, e.entry_id FROM {}",
+                STATUS_ENTRY.replace("{}", "FULL JOIN")
+            ),
+            false,
+        ),
+        (
+            "SELECT s.id FROM sys_invocation_status s \
+             WHERE s.id IN (SELECT entry_id FROM sys_vqueue_entry_status)"
+                .to_owned(),
+            false,
+        ),
+        (
+            "SELECT s.id FROM sys_invocation_status s \
+             WHERE s.id NOT IN (SELECT entry_id FROM sys_vqueue_entry_status)"
+                .to_owned(),
+            false,
+        ),
+        (
+            "SELECT s.id FROM sys_invocation_status s WHERE NOT EXISTS \
+             (SELECT 1 FROM sys_vqueue_entry_status e WHERE e.entry_id = s.id)"
+                .to_owned(),
+            false,
+        ),
+        (
+            format!(
+                "SELECT s.id, e.stage FROM {} AND s.partition_key = e.partition_key",
+                STATUS_ENTRY.replace("{}", "JOIN")
+            ),
+            false,
+        ),
+        (
+            "SELECT s.id, e.stage FROM sys_invocation_status s \
+             JOIN sys_vqueue_entry_status e ON concat(s.id, '') = e.entry_id"
+                .to_owned(),
+            true,
+        ),
+        (
+            "SELECT a.id, b.id FROM sys_invocation_status a \
+             JOIN sys_invocation_status b ON a.scope = b.scope"
+                .to_owned(),
+            true,
+        ),
+        (
+            "SELECT a.id, b.id FROM sys_invocation_status a \
+             LEFT JOIN sys_invocation_status b ON a.scope = b.scope AND a.id <> b.id"
+                .to_owned(),
+            true,
+        ),
+        (
+            format!(
+                "SELECT e.entry_id FROM sys_vqueue_entry_status e WHERE e.entry_id IN \
+                 (SELECT id FROM sys_invocation_status WHERE created_at < {none})"
+            ),
+            false,
+        ),
+        (
+            "SELECT e.entry_id, e.stage FROM sys_vqueue_entry_status e WHERE e.entry_id IN \
+             (SELECT s.id FROM sys_invocation_status s ORDER BY s.created_at DESC, s.id LIMIT 3)"
+                .to_owned(),
+            true,
+        ),
+        (
+            format!(
+                "SELECT e.entry_id FROM sys_vqueue_entry_status e WHERE e.entry_id IN \
+                 (SELECT s.id FROM sys_invocation_status s WHERE s.created_at < {none} \
+                 ORDER BY s.id LIMIT 3)"
+            ),
+            true,
+        ),
+        (
+            "SELECT a.partition_key, a.id, b.scope FROM sys_invocation_status a \
+             JOIN sys_invocation_status b ON a.scope = b.scope WHERE a.scope IN \
+             (SELECT scope FROM sys_invocation_status WHERE scope IS NOT NULL \
+             ORDER BY scope LIMIT 3)"
+                .to_owned(),
+            true,
+        ),
+        (
+            "SELECT e.entry_id FROM sys_vqueue_entry_status e WHERE e.entry_id IN \
+             (SELECT id FROM sys_invocation_status ORDER BY created_at DESC, id LIMIT 12) \
+             AND e.entry_id IN \
+             (SELECT id FROM sys_invocation_status ORDER BY created_at, id LIMIT 30)"
+                .to_owned(),
+            true,
+        ),
+        (
+            "SELECT id, status FROM sys_invocation ORDER BY created_at DESC, id LIMIT 10"
+                .to_owned(),
+            true,
+        ),
+        (
+            "SELECT v.entry_id FROM sys_vqueues v WHERE v.id IN \
+             (SELECT vm.id FROM sys_vqueue_meta vm ORDER BY vm.id LIMIT 3)"
+                .to_owned(),
+            true,
+        ),
+    ];
+    let explain = async |sql: &str| {
+        rows_of_execution(session.as_ref(), &format!("EXPLAIN {sql}"))
+            .await
+            .0
+            .join("\n")
+    };
+    let reads_filters =
+        |plan: &str| plan.contains("dynamic_filters=") || plan.contains("RelayFiltersExec");
+
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.admin.query_engine.disable_dynamic_filters = true;
+    Configuration::set(config.clone());
+    let mut expected = Vec::with_capacity(cases.len());
+    for (sql, _) in &cases {
+        let plan = explain(sql).await;
+        assert!(!reads_filters(&plan), "{sql}\n{plan}");
+        expected.push(rows_and_warnings(session.as_ref(), sql).await.0);
+    }
+    config.admin.query_engine.disable_dynamic_filters = false;
+    Configuration::set(config);
+
+    for ((sql, filtered), expected) in cases.iter().zip(&expected) {
+        let plan = explain(sql).await;
+        if *filtered {
+            assert!(reads_filters(&plan), "{sql}\n{plan}");
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                &rows_and_warnings(session.as_ref(), sql).await.0,
+                expected,
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            &rows_and_warnings(small_lists.as_ref(), sql).await.0,
+            expected,
+            "small key lists: {sql}"
+        );
+    }
+}
+
+/// A join's complete filter on invocation IDs names no complete journal keys,
+/// an invocation and an index, but narrows the journal's scan: the journal
+/// reads only the entries of the invocations the filter names, as it would for
+/// the same condition in the query. On the coordinator and within partitions,
+/// the rows are the same as with dynamic filters off.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_filters_narrow_journal_reads_to_their_invocations() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    put_journals(&fixture).await;
+    let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
+    env.register_tables(UserTables::new(
+        fixture.partitions.clone(),
+        fixture.scanners.clone(),
+    ))
+    .await
+    .unwrap();
+    let engine = DataFusionQueryEngine::from_env(env, None);
+    let session = engine.create_session(SessionOptions::default()).unwrap();
+    let metric = |analyzed: &str, table: &str, name: &str| -> u64 {
+        analyzed
+            .lines()
+            .filter(|line| line.contains(&format!("table={table}")))
+            .filter_map(|line| line.split(&format!("{name}=")).nth(1))
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum()
+    };
+    // (query, journal entries read with dynamic filters on), out of the 80 entries
+    // with them off.
+    for (sql, narrowed) in [
+        // On the coordinator: the three oldest invocations, of the first
+        // partition: the first's three entries and the second's two.
+        (
+            "SELECT j.id, j.index FROM sys_journal j WHERE j.id IN \
+             (SELECT s.id FROM sys_invocation_status s ORDER BY s.created_at, s.id LIMIT 3)",
+            5,
+        ),
+        // Within each partition, its four statuses: the same five entries of its
+        // first two invocations, and the three of the invocation without a status
+        // at its first key, of uuid 9. The journal reads every listed partition
+        // key with every listed uuid, and the scoped invocation's uuid is 9 too.
+        // The page is the 7 rows of the four newest statuses: no invocation's
+        // entries are split by the LIMIT, whose order doesn't tell them apart.
+        (
+            "SELECT s.id, j.index FROM sys_invocation_status s LEFT JOIN sys_journal j \
+             ON j.id = s.id ORDER BY s.created_at DESC, s.id LIMIT 7",
+            8 * 8,
+        ),
+    ] {
+        let analyze = async || {
+            rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+                .await
+                .0
+                .join("\n")
+        };
+        let rows = rows_and_warnings(session.as_ref(), sql).await.0;
+        let analyzed = analyze().await;
+        assert_eq!(
+            metric(&analyzed, "sys_journal.v", "read_rows"),
+            narrowed,
+            "{analyzed}"
+        );
+        // Every partition's read of each layout, narrowed.
+        assert_eq!(
+            metric(&analyzed, "sys_journal.v", "dynamic_lookups"),
+            16,
+            "{analyzed}"
+        );
+
+        let mut config = Configuration::pinned().as_ref().clone();
+        config.admin.query_engine.disable_dynamic_filters = true;
+        Configuration::set(config.clone());
+        assert_eq!(
+            rows_and_warnings(session.as_ref(), sql).await.0,
+            rows,
+            "{sql}"
+        );
+        assert_eq!(
+            metric(&analyze().await, "sys_journal.v", "read_rows"),
+            80,
+            "{sql}"
+        );
+        config.admin.query_engine.disable_dynamic_filters = false;
+        Configuration::set(config);
+    }
+    // Journal events have no primary key lookups, and narrow their scan the same
+    // way, by invocation. The fixture has none: the reads are what's checked.
+    let events = "SELECT e.id FROM sys_journal_events e WHERE e.id IN \
+         (SELECT s.id FROM sys_invocation_status s ORDER BY s.created_at, s.id LIMIT 3)";
+    let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {events}"))
+        .await
+        .0
+        .join("\n");
+    assert_eq!(
+        metric(&analyzed, "sys_journal_events", "dynamic_lookups"),
+        8,
+        "{analyzed}"
+    );
 }

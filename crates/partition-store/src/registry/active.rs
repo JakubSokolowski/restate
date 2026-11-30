@@ -70,6 +70,21 @@ pub(crate) struct Family {
     pub(crate) requires_vqueues: bool,
 }
 
+impl Family {
+    /// Whether the family lists the definition `name`: a declaration's
+    /// `family:` checks it when the crate builds.
+    pub(crate) const fn lists(&self, name: &str) -> bool {
+        let mut at = 0;
+        while at < self.definitions.len() {
+            if crate::index::binding::same(self.definitions[at].name, name) {
+                return true;
+            }
+            at += 1;
+        }
+        false
+    }
+}
+
 /// An entry-scoped index or statistic known to this binary.
 pub(crate) struct IndexDefinition {
     /// The stable name, including its version.
@@ -310,7 +325,8 @@ impl PublishedRegistry {
         Ok(entry.id)
     }
 
-    /// The token list every entry written now stores.
+    /// The token list every entry written now stores: the Backfilling indexes'
+    /// IDs. A backfill keeps only these of a filled entry's earlier tokens.
     pub(crate) fn touched_by_on_write(&self) -> &[u8] {
         &self.maintaining
     }
