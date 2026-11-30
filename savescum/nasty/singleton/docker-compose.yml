@@ -1,0 +1,57 @@
+name: restate-nasty-single
+
+services:
+  restate1:
+    build:
+      context: ../../restate
+      dockerfile: Dockerfile
+    command: ["--config-file", "/etc/restate/restate-single.toml"]
+    volumes:
+      - restate1_data:/restate-data
+      - restate1_localloglet:/restate-data/restate1/local-loglet
+    ports:
+      - "8080:8080"
+      - "9070:9070"
+
+  worker:
+    build:
+      context: ../worker
+      dockerfile: Dockerfile
+    depends_on:
+      restate1:
+        condition: service_started
+    ports:
+      - "9080:9080"
+    labels:
+      savescum.faults.target: "true"
+
+  driver:
+    build:
+      context: ../driver
+      dockerfile: Dockerfile
+    environment:
+      RESTATE_INGRESS_NODES: "http://restate1:8080"
+      RESTATE_ADMIN_NODES: "http://restate1:9070"
+      WORKER_URI: "http://worker:9080"
+    depends_on:
+      restate1:
+        condition: service_started
+      worker:
+        condition: service_started
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "250"
+      savescum.faults.min_interval_ms: "350"
+      savescum.faults.max_interval_ms: "1100"
+      savescum.faults.restart_delay_ms: "150"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "128"
+      savescum.faults.swarm: "true"
+
+volumes:
+  restate1_data: {}
+  restate1_localloglet: {}

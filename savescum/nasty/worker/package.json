@@ -1,0 +1,8 @@
+{
+  "name": "restate-savescum-nasty-worker",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@restatedev/restate-sdk": "^1.18.0"
+  }
+}
