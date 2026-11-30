@@ -1,3 +1,4 @@
+import * as http2 from "node:http2";
 import * as restate from "@restatedev/restate-sdk";
 
 let localNonce = 0;
@@ -154,15 +155,15 @@ const OrderWorkflow = restate.workflow({
   },
 });
 
-restate
-  .serve({
-    services: [Ledger, Bank, Receiver, Sender, IdempotentOps, OrderWorkflow],
-    port: 9080,
-  })
-  .then(() => {
-    console.log("worker: Restate SDK server listening on :9080");
-  })
-  .catch((err) => {
-    console.error("worker: fatal error", err);
-    process.exit(1);
-  });
+const handler = restate.createEndpointHandler({
+  services: [Ledger, Bank, Receiver, Sender, IdempotentOps, OrderWorkflow],
+});
+
+const server = http2.createServer(handler);
+server.on("error", (err) => {
+  console.error("worker: fatal error", err);
+  process.exit(1);
+});
+server.listen(9080, "0.0.0.0", () => {
+  console.log("worker: Restate SDK HTTP/2 server listening on 0.0.0.0:9080");
+});

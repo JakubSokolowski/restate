@@ -97,17 +97,14 @@ function tcpProbe(host: string, port: number, timeoutMs = 400): Promise<boolean>
 }
 
 async function waitForPorts(): Promise<void> {
-  console.log("driver: waiting for restate1/2/3 fabric ports and worker:9080");
-  const targets: Array<[string, number]> = [
-    ["restate1", 5122],
-    ["restate2", 5122],
-    ["restate3", 5122],
-    ["worker", 9080],
-  ];
+  const targets: Array<[string, number]> = INGRESS_NODES.map((u) => [new URL(u).hostname, 5122]);
+  const workerUrl = new URL(WORKER_URI);
+  targets.push([workerUrl.hostname, Number(workerUrl.port || "9080")]);
+  console.log(`driver: waiting for ${targets.map(([h, p]) => `${h}:${p}`).join(", ")}`);
   for (let attempt = 1; attempt <= 300; attempt++) {
     const checks = await Promise.all(targets.map(([h, p]) => tcpProbe(h, p, 400)));
     if (checks.every(Boolean)) {
-      console.log(`driver: all 3 Restate nodes + worker listening attempt=${attempt}`);
+      console.log(`driver: all ${targets.length} endpoints listening attempt=${attempt}`);
       return;
     }
     await Bun.sleep(100);

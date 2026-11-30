@@ -3,6 +3,7 @@ node-name = "restate1"
 force-node-id = 1
 auto-provision = true
 base-dir = "/restate-data"
+bind-address = "0.0.0.0:5122"
 advertised-address = "http://restate1:5122"
 default-num-partitions = 2
 default-replication = 2
@@ -13,6 +14,12 @@ rocksdb-high-priority-threads = 1
 gossip-suspect-interval = "1s"
 log-filter = "warn,restate=info"
 log-disable-ansi-codes = true
+
+[admin]
+bind-address = "0.0.0.0:9070"
+
+[ingress]
+bind-address = "0.0.0.0:8080"
 
 [metadata-client]
 type = "replicated"
