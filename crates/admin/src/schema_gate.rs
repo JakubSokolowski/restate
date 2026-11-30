@@ -101,10 +101,17 @@ impl SchemaGate {
         Waiter(std::sync::Arc::clone(&self.waiters))
     }
 
-    /// Number of callers currently blocked in [`Self::wait_until_caught_up`].
+    /// Waits until `count` callers are blocked in [`Self::wait_until_caught_up`].
     #[cfg(test)]
-    pub(crate) fn waiters(&self) -> usize {
-        self.waiters.load(std::sync::atomic::Ordering::SeqCst)
+    pub(crate) async fn wait_for_waiters(&self, count: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.waiters.load(std::sync::atomic::Ordering::SeqCst) != count {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected {count} waiter(s) on the gate"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// Builds a gate over a state channel, for tests that drive the state themselves.
@@ -202,40 +209,121 @@ async fn stored_schema_version(store: &MetadataStoreClient) -> Option<Version> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use bytestring::ByteString;
     use googletest::prelude::*;
+
+    use restate_core::{TaskCenter, TestCoreEnv};
+    use restate_metadata_store::{ProvisionedMetadataStore, ReadError, WriteError};
+    use restate_types::metadata::{Precondition, VersionedValue};
+    use restate_types::schema::Schema;
 
     use super::*;
 
     #[restate_core::test]
-    async fn a_waiter_on_an_open_gate_gets_ok() {
-        let (sender, state) = watch::channel(Some(Version::INVALID));
-        let gate = SchemaGate::from_state(state);
-        sender.send_replace(None);
-
-        assert_that!(gate.wait_until_caught_up().await, ok(eq(())));
-    }
-
-    #[restate_core::test]
-    async fn a_waiter_gets_err_when_the_gate_stops_before_opening() {
+    async fn waiters_get_through_only_an_open_gate() -> anyhow::Result<()> {
         let (sender, state) = watch::channel(Some(Version::MIN.next()));
         let gate = SchemaGate::from_state(state);
 
-        let waiter = tokio::spawn({
+        let (waited, cancelled) = tokio::sync::oneshot::channel();
+        let waiter = TaskCenter::spawn(TaskKind::Background, "waiter", {
+            let gate = gate.clone();
+            async move {
+                let _ = waited.send(gate.wait_until_caught_up().await);
+                Ok(())
+            }
+        })?;
+        gate.wait_for_waiters(1).await;
+        TaskCenter::cancel_task(waiter)
+            .expect("the waiter runs")
+            .await?;
+        assert!(matches!(cancelled.await?, Err(NotCaughtUp::Cancelled)));
+
+        // The gate task holds the sender and drops it when it stops (shutdown, panic).
+        let closed = tokio::spawn({
             let gate = gate.clone();
             async move { gate.wait_until_caught_up().await }
         });
-
-        // The gate task holds the sender and drops it when it stops (shutdown, panic).
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while gate.waiters() == 0 {
-            assert!(tokio::time::Instant::now() < deadline, "never waited");
-            tokio::task::yield_now().await;
-        }
+        gate.wait_for_waiters(1).await;
         drop(sender);
+        assert!(matches!(closed.await?, Err(NotCaughtUp::Closed)));
 
-        assert!(matches!(
-            waiter.await.expect("the waiter does not panic"),
-            Err(NotCaughtUp::Closed)
-        ));
+        let (_sender, state) = watch::channel(None);
+        assert_that!(
+            SchemaGate::from_state(state).wait_until_caught_up().await,
+            ok(eq(()))
+        );
+        Ok(())
+    }
+
+    /// Fails every read until `available` is set. The gate only reads versions.
+    struct FlakyStore {
+        available: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProvisionedMetadataStore for FlakyStore {
+        async fn get(
+            &self,
+            _key: ByteString,
+        ) -> std::result::Result<Option<VersionedValue>, ReadError> {
+            unimplemented!()
+        }
+
+        async fn get_version(
+            &self,
+            _key: ByteString,
+        ) -> std::result::Result<Option<Version>, ReadError> {
+            if self.available.load(Ordering::SeqCst) {
+                Ok(Some(Version::MIN))
+            } else {
+                Err(ReadError::terminal(std::io::Error::other("unavailable")))
+            }
+        }
+
+        async fn put(
+            &self,
+            _key: ByteString,
+            _value: VersionedValue,
+            _precondition: Precondition,
+        ) -> std::result::Result<(), WriteError> {
+            unimplemented!()
+        }
+
+        async fn delete(
+            &self,
+            _key: ByteString,
+            _precondition: Precondition,
+        ) -> std::result::Result<(), WriteError> {
+            unimplemented!()
+        }
+    }
+
+    #[restate_core::test]
+    async fn gate_retries_terminal_store_errors() -> anyhow::Result<()> {
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
+        env.metadata_writer
+            .update(Arc::new(Schema::initial()))
+            .await?;
+
+        let available = Arc::new(AtomicBool::new(false));
+        let store = FlakyStore {
+            available: Arc::clone(&available),
+        };
+        let gate = SchemaGate::spawn(MetadataStoreClient::new(store, None))?;
+
+        // The node already has the stored version, but the gate cannot know that until the store
+        // answers.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), gate.wait_until_caught_up())
+                .await
+                .is_err()
+        );
+
+        available.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_until_caught_up()).await??;
+        Ok(())
     }
 }

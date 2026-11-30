@@ -317,10 +317,8 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use bytestring::ByteString;
     use googletest::prelude::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -330,9 +328,7 @@ mod tests {
     use restate_core::partitions::PartitionRouting;
     use restate_core::{TaskCenter, TaskId, TaskKind, TestCoreEnv};
     use restate_ingestion_client::SessionOptions;
-    use restate_metadata_store::{
-        MetadataStore, MetadataStoreClient, ProvisionError, ReadError, WriteError,
-    };
+    use restate_metadata_store::MetadataStoreClient;
     use restate_service_client::{AssumeRoleCacheMode, ServiceClient};
     use restate_storage_query_api::QueryEngine;
     use restate_types::Version;
@@ -345,11 +341,11 @@ mod tests {
     use restate_types::identifiers::DeploymentId;
     use restate_types::identifiers::PartitionProcessorRpcRequestId;
     use restate_types::live::Live;
-    use restate_types::metadata::{Precondition, VersionedValue};
+    use restate_types::metadata::Precondition;
     use restate_types::metadata_store::keys::SCHEMA_INFORMATION_KEY;
     use restate_types::net::address::{AdminPort, ListenerPort};
     use restate_types::net::listener::{AddressBook, Listeners};
-    use restate_types::nodes_config::{NodesConfiguration, Role};
+    use restate_types::nodes_config::Role;
     use restate_types::partition_processor::client::{
         PartitionProcessorClient, PartitionProcessorClientError, PartitionProcessorRpc,
     };
@@ -390,8 +386,7 @@ mod tests {
             .expect("valid listener options")
     }
 
-    /// Binds the admin listener on a random localhost port and publishes the address book, so the
-    /// service can advertise its address.
+    /// Binds a random localhost port and publishes the address book the service advertises from.
     async fn bind_admin_listeners(data_dir: &Path) -> (Listeners<AdminPort>, SocketAddr) {
         let config = Configuration {
             common: CommonOptionsBuilder::default()
@@ -536,8 +531,7 @@ mod tests {
         (schema, deployment.id)
     }
 
-    /// Sends a GET over a fresh connection, returning its status and body, or `None` if no response
-    /// arrives in time.
+    /// Status and body of a GET, or `None` if no response arrives in time.
     async fn get(address: SocketAddr, path: &str, timeout: Duration) -> Option<(u16, String)> {
         let mut stream = TcpStream::connect(address)
             .await
@@ -562,8 +556,6 @@ mod tests {
         Some((status, body.to_owned()))
     }
 
-    /// Waits until the gate reports `expected`. Panics if it reports something else first, so the
-    /// tests never proceed on stale state.
     async fn wait_for_gate(mut state: watch::Receiver<Option<Version>>, expected: Option<Version>) {
         loop {
             if *state.borrow_and_update() == expected {
@@ -576,21 +568,6 @@ mod tests {
         }
     }
 
-    /// Waits until `count` callers are blocked in the gate's wait. The admin API task is the only
-    /// caller in these tests, so this observes that it has reached the wait.
-    async fn wait_for_waiters(gate: &SchemaGate, count: usize) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while gate.waiters() != count {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "expected {count} waiter(s) on the gate, saw {}",
-                gate.waiters()
-            );
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    }
-
-    /// Cancels the admin API and asserts that it stops without panicking.
     async fn cancel_admin_api(task: TaskId) {
         let handle = TaskCenter::cancel_task(task).expect("the admin API runs");
         tokio::time::timeout(Duration::from_secs(1), handle)
@@ -628,7 +605,7 @@ mod tests {
         // The gate is observably waiting for the store's version, which the node does not have,
         // and the admin API task is observably blocked on it.
         wait_for_gate(gate.watch(), Some(stored.version())).await;
-        wait_for_waiters(&gate, 1).await;
+        gate.wait_for_waiters(1).await;
         assert_that!(env.metadata.schema_version(), eq(Version::MIN));
         assert_that!(
             get(address, "/health", Duration::from_millis(200)).await,
@@ -660,128 +637,6 @@ mod tests {
         assert_that!(body, contains_substring("greeter.Greeter"));
 
         cancel_admin_api(task).await;
-        Ok(())
-    }
-
-    #[restate_core::test]
-    async fn shutdown_while_waiting_for_the_schema_returns_promptly() -> anyhow::Result<()> {
-        let env = TestCoreEnv::create_with_single_node(1, 1).await;
-        env.metadata_writer
-            .update(Arc::new(Schema::initial()))
-            .await
-            .expect("the node loads the empty schema");
-
-        let store = MetadataStoreClient::new_in_memory();
-        let (stored, _) = schema_with_a_deployment().await;
-        store
-            .put(
-                SCHEMA_INFORMATION_KEY.clone(),
-                &stored,
-                Precondition::DoesNotExist,
-            )
-            .await
-            .expect("the store holds a newer schema");
-
-        let data_dir = restate_test_util::tempdir().expect("a temp dir");
-        let (listeners, _) = bind_admin_listeners(data_dir.path()).await;
-        let gate = SchemaGate::spawn(store.clone()).expect("the gate starts");
-        let task = spawn_admin_api(&env, listeners, gate.clone()).await;
-
-        // Cancel only once the gate is observably waiting for a version the node does not have and
-        // the admin API task is blocked on it.
-        wait_for_gate(gate.watch(), Some(stored.version())).await;
-        wait_for_waiters(&gate, 1).await;
-        cancel_admin_api(task).await;
-
-        Ok(())
-    }
-
-    /// A metadata store that fails every operation until it is marked available.
-    #[derive(Default)]
-    struct UnavailableStore {
-        available: Arc<AtomicBool>,
-        schema_version: Option<Version>,
-    }
-
-    #[derive(Debug, thiserror::Error)]
-    #[error("the metadata store is unavailable")]
-    struct StoreUnavailable;
-
-    #[async_trait::async_trait]
-    impl MetadataStore for UnavailableStore {
-        async fn get(
-            &self,
-            _key: ByteString,
-        ) -> std::result::Result<Option<VersionedValue>, ReadError> {
-            Err(ReadError::terminal(StoreUnavailable))
-        }
-
-        async fn get_version(
-            &self,
-            _key: ByteString,
-        ) -> std::result::Result<Option<Version>, ReadError> {
-            if !self.available.load(Ordering::SeqCst) {
-                return Err(ReadError::terminal(StoreUnavailable));
-            }
-            Ok(self.schema_version)
-        }
-
-        async fn put(
-            &self,
-            _key: ByteString,
-            _value: VersionedValue,
-            _precondition: Precondition,
-        ) -> std::result::Result<(), WriteError> {
-            Err(WriteError::terminal(StoreUnavailable))
-        }
-
-        async fn delete(
-            &self,
-            _key: ByteString,
-            _precondition: Precondition,
-        ) -> std::result::Result<(), WriteError> {
-            Err(WriteError::terminal(StoreUnavailable))
-        }
-
-        async fn provision(
-            &self,
-            _nodes_configuration: &NodesConfiguration,
-        ) -> std::result::Result<bool, ProvisionError> {
-            Err(ProvisionError::terminal(StoreUnavailable))
-        }
-    }
-
-    #[restate_core::test]
-    async fn gate_opens_once_the_metadata_store_answers() -> anyhow::Result<()> {
-        let env = TestCoreEnv::create_with_single_node(1, 1).await;
-        env.metadata_writer
-            .update(Arc::new(Schema::initial()))
-            .await
-            .expect("the node loads the empty schema");
-
-        let available = Arc::new(AtomicBool::new(false));
-        let store = UnavailableStore {
-            available: Arc::clone(&available),
-            schema_version: Some(Version::MIN),
-        };
-        let gate =
-            SchemaGate::spawn(MetadataStoreClient::new(store, None)).expect("the gate starts");
-
-        // The node has the empty schema locally, but the gate cannot know it is up to date while
-        // the store keeps failing: terminal errors do not end the retries.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), gate.wait_until_caught_up())
-                .await
-                .is_err(),
-            "the gate cannot open while the metadata store keeps failing"
-        );
-
-        available.store(true, Ordering::SeqCst);
-        tokio::time::timeout(Duration::from_secs(5), gate.wait_until_caught_up())
-            .await
-            .expect("the gate answers once the store does")
-            .expect("the gate opened");
-
         Ok(())
     }
 }
