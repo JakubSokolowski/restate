@@ -459,47 +459,12 @@ mod tests {
     }
 
     fn greeter_service() -> endpoint_manifest::Service {
-        endpoint_manifest::Service {
-            abort_timeout: None,
-            documentation: None,
-            ingress_private: None,
-            preemptable: None,
-            ty: endpoint_manifest::ServiceType::Service,
-            name: "greeter.Greeter".parse().expect("a valid service name"),
-            retry_policy_exponentiation_factor: None,
-            retry_policy_initial_interval: None,
-            retry_policy_max_attempts: None,
-            retry_policy_max_interval: None,
-            handlers: vec![endpoint_manifest::Handler {
-                abort_timeout: None,
-                documentation: None,
-                idempotency_retention: None,
-                name: "greet".parse().expect("a valid handler name"),
-                ty: None,
-                input: None,
-                output: None,
-                retry_policy_exponentiation_factor: None,
-                retry_policy_initial_interval: None,
-                retry_policy_max_attempts: None,
-                retry_policy_max_interval: None,
-                metadata: Default::default(),
-                inactivity_timeout: None,
-                journal_retention: None,
-                workflow_completion_retention: None,
-                enable_lazy_state: None,
-                eager_state_keys_whitelist: vec![],
-                ingress_private: None,
-                preemptable: None,
-                retry_policy_on_max_attempts: None,
-            }],
-            idempotency_retention: None,
-            inactivity_timeout: None,
-            journal_retention: None,
-            metadata: Default::default(),
-            enable_lazy_state: None,
-            eager_state_keys_whitelist: vec![],
-            retry_policy_on_max_attempts: None,
-        }
+        serde_json::from_value(serde_json::json!({
+            "name": "greeter.Greeter",
+            "ty": "SERVICE",
+            "handlers": [{ "name": "greet" }],
+        }))
+        .expect("a valid service manifest")
     }
 
     /// The schema a registration writes: the empty initial schema plus one HTTP deployment.
