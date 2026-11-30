@@ -8,6 +8,7 @@ services:
     command: ["--config-file", "/etc/restate/restate-single.toml"]
     volumes:
       - restate1_data:/restate-data
+      - restate1_localloglet:/restate-data/restate1/local-loglet
     ports:
       - "8080:8080"
       - "9070:9070"
@@ -49,8 +50,9 @@ services:
       savescum.faults.clock_jump_min_ms: "2000"
       savescum.faults.clock_jump_max_ms: "15000"
       savescum.faults.power_loss_mode: "mixed"
-      savescum.faults.power_loss_volume_mib: "64"
+      savescum.faults.power_loss_volume_mib: "128"
       savescum.faults.swarm: "true"
 
 volumes:
   restate1_data: {}
+  restate1_localloglet: {}

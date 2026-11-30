@@ -9,6 +9,7 @@ default-num-partitions = 1
 default-replication = 1
 default-thread-pool-size = 2
 rocksdb-total-memory-size = "256MB"
+rocksdb-total-memtables-ratio = 0.1
 rocksdb-low-priority-threads = 1
 rocksdb-high-priority-threads = 1
 gossip-suspect-interval = "1s"
