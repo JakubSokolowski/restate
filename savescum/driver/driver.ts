@@ -101,15 +101,17 @@ async function waitForPorts(): Promise<void> {
   const workerUrl = new URL(WORKER_URI);
   targets.push([workerUrl.hostname, Number(workerUrl.port || "9080")]);
   console.log(`driver: waiting for ${targets.map(([h, p]) => `${h}:${p}`).join(", ")}`);
-  for (let attempt = 1; attempt <= 300; attempt++) {
-    const checks = await Promise.all(targets.map(([h, p]) => tcpProbe(h, p, 400)));
-    if (checks.every(Boolean)) {
+  let lastChecks: boolean[] = targets.map(() => false);
+  for (let attempt = 1; attempt <= 120; attempt++) {
+    lastChecks = await Promise.all(targets.map(([h, p]) => tcpProbe(h, p, 300)));
+    if (lastChecks.every(Boolean)) {
       console.log(`driver: all ${targets.length} endpoints listening attempt=${attempt}`);
       return;
     }
     await Bun.sleep(100);
   }
-  throw new Error("timed out waiting for Restate nodes and worker");
+  const summary = targets.map(([h, p], i) => `${h}:${p}=${lastChecks[i] ? "up" : "down"}`).join(",");
+  throw new Error(`ports_timeout:${summary}`);
 }
 
 async function provisionCluster(): Promise<void> {
@@ -149,14 +151,17 @@ async function provisionCluster(): Promise<void> {
 }
 
 async function waitForAdminHealth(): Promise<void> {
-  for (let attempt = 1; attempt <= 200; attempt++) {
+  let lastStatuses: string[] = [];
+  for (let attempt = 1; attempt <= 80; attempt++) {
     let okCount = 0;
+    lastStatuses = [];
     for (const admin of ADMIN_NODES) {
       try {
-        const res = await fetch(`${admin}/health`, { signal: AbortSignal.timeout(500) });
+        const res = await fetch(`${admin}/health`, { signal: AbortSignal.timeout(400) });
+        lastStatuses.push(`${admin}=${res.status}`);
         if (res.status === 200) okCount += 1;
-      } catch {
-        // retry
+      } catch (e) {
+        lastStatuses.push(`${admin}=err:${String(e).slice(0, 30)}`);
       }
     }
     if (okCount === ADMIN_NODES.length) {
@@ -165,48 +170,65 @@ async function waitForAdminHealth(): Promise<void> {
     }
     await Bun.sleep(100);
   }
-  throw new Error("timed out waiting for Restate admin health");
+  throw new Error(`admin_health_timeout:${lastStatuses.join(",")}`);
 }
 
 async function registerWorker(): Promise<void> {
-  for (let attempt = 1; attempt <= 60; attempt++) {
+  let lastInfo = "";
+  for (let attempt = 1; attempt <= 40; attempt++) {
     const admin = ADMIN_NODES[attempt % ADMIN_NODES.length];
-    const r = await req(`${admin}/deployments`, "POST", { uri: WORKER_URI, force: true }, undefined, 3000);
+    const r = await req(`${admin}/deployments`, "POST", { uri: WORKER_URI, force: true }, undefined, 2500);
+    lastInfo = `status=${r.status}_body=${JSON.stringify(r.json).slice(0, 80)}`;
     if (r.ok && (r.status === 200 || r.status === 201 || r.status === 409)) {
       console.log(`driver: worker deployment registered status=${r.status} attempt=${attempt}`);
       return;
     }
     await Bun.sleep(150);
   }
-  throw new Error("failed to register Restate worker deployment");
+  throw new Error(`register_worker_failed:${lastInfo}`);
 }
 
 async function initBank(): Promise<void> {
-  for (let attempt = 1; attempt <= 60; attempt++) {
+  let lastInfo = "";
+  for (let attempt = 1; attempt <= 40; attempt++) {
     const ingress = INGRESS_NODES[attempt % INGRESS_NODES.length];
     const r = await req(
       `${ingress}/Bank/main/init`,
       "POST",
       { accounts: BANK_ACCOUNTS, initialBalance: BANK_INITIAL },
       undefined,
-      3000
+      2500
     );
+    lastInfo = `status=${r.status}_body=${JSON.stringify(r.json).slice(0, 80)}`;
     if (r.ok && r.status === 200) {
       console.log(`driver: Bank initialized attempt=${attempt}`);
       return;
     }
     await Bun.sleep(150);
   }
-  throw new Error("failed to initialize Bank virtual object");
+  throw new Error(`init_bank_failed:${lastInfo}`);
 }
 
-await waitForPorts();
-await waitForAdminHealth();
-await registerWorker();
-await initBank();
+try {
+  await waitForPorts();
+  await waitForAdminHealth();
+  await registerWorker();
+  await initBank();
+} catch (err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`driver: boot failed: ${msg}`);
+  sdk.setupComplete();
+  await sdk.flush();
+  await Bun.sleep(100);
+  sdk.always("restate_boot_succeeded", false, msg);
+  await sdk.flush();
+  while (true) {
+    await Bun.sleep(1000);
+  }
+}
 sdk.setupComplete();
 await sdk.flush();
-console.log("driver: setup_complete sent, starting 3-node Restate durable execution workload");
+console.log("driver: setup_complete sent, starting Restate durable execution workload");
 
 function pickIngress(): string {
   return sdk.randomChoice(INGRESS_NODES);
