@@ -39,7 +39,8 @@ async function req(
   timeoutMs = 2000
 ): Promise<ApiResp> {
   try {
-    const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
+    // Disable HTTP/1.1 keep-alive pooling so Bun fetch never silently retries a POST on socket reset
+    const headers: Record<string, string> = { connection: "close", ...(extraHeaders ?? {}) };
     if (body !== undefined) {
       headers["content-type"] = "application/json";
     }
@@ -102,7 +103,7 @@ async function waitForPorts(): Promise<void> {
   targets.push([workerUrl.hostname, Number(workerUrl.port || "9080")]);
   console.log(`driver: waiting for ${targets.map(([h, p]) => `${h}:${p}`).join(", ")}`);
   let lastChecks: boolean[] = targets.map(() => false);
-  for (let attempt = 1; attempt <= 120; attempt++) {
+  for (let attempt = 1; attempt <= 200; attempt++) {
     lastChecks = await Promise.all(targets.map(([h, p]) => tcpProbe(h, p, 300)));
     if (lastChecks.every(Boolean)) {
       console.log(`driver: all ${targets.length} endpoints listening attempt=${attempt}`);
@@ -152,7 +153,7 @@ async function provisionCluster(): Promise<void> {
 
 async function waitForAdminHealth(): Promise<void> {
   let lastStatuses: string[] = [];
-  for (let attempt = 1; attempt <= 80; attempt++) {
+  for (let attempt = 1; attempt <= 120; attempt++) {
     let okCount = 0;
     lastStatuses = [];
     for (const admin of ADMIN_NODES) {
@@ -271,6 +272,14 @@ let nextIdemSeq = 1;
 // 7. Workflows
 const ackedWorkflows = new Map<string, { tag: string; runNonce: string }>();
 let nextWfSeq = 1;
+
+// 8. Delayed sends (Sender -> Receiver with delay)
+const ackedDelayed = new Map<string, { to: string }>();
+let nextDelaySeq = 1;
+
+// 9. Awakeable gates
+const resolvedAwakeables = new Map<string, { tag: string; val: string; preNonce: string }>();
+let nextAwkSeq = 1;
 
 async function opLedgerAppend(workerId: number): Promise<void> {
   const id = nextEntryId++;
@@ -448,9 +457,12 @@ async function opWorkflow(): Promise<void> {
     const wfId = ids[sdk.randomInt(ids.length)];
     const exp = ackedWorkflows.get(wfId)!;
     const node = pickIngress();
-    // Re-submitting the same workflow ID must return the exact same runNonce, never re-execute!
+    // Re-submitting the same workflow ID must either be rejected (409) or return the exact same runNonce, never re-execute!
     const r = await req(`${node}/OrderWorkflow/${wfId}/run`, "POST", { tag: exp.tag }, undefined, 2200);
-    if (r.ok && r.status === 200 && r.json) {
+    if (r.ok && r.status === 409) {
+      sdk.always("restate_workflow_runs_once", true);
+      sdk.reachable("workflow_duplicate_rejected");
+    } else if (r.ok && r.status === 200 && r.json) {
       const res = r.json as { runNonce?: string };
       const same = res.runNonce === exp.runNonce;
       sdk.always(
@@ -465,6 +477,16 @@ async function opWorkflow(): Promise<void> {
         await sdk.flush();
       } else {
         sdk.reachable("workflow_replay_verified");
+      }
+    }
+    const st = await req(`${pickIngress()}/OrderWorkflow/${wfId}/getStatus`, "POST", {}, undefined, 1800);
+    if (st.ok && st.status === 200 && st.json) {
+      const res = st.json as { tag?: string; runNonce?: string; done?: boolean };
+      const durable = res.done === true && res.runNonce === exp.runNonce && res.tag === exp.tag;
+      sdk.always("restate_workflow_state_durable", durable, `wfId=${wfId}_got=${res.runNonce}_done=${res.done}`);
+      if (!durable) {
+        console.error(`DEFECT restate_workflow_state_durable wfId=${wfId} got=${JSON.stringify(res)} exp=${JSON.stringify(exp)}`);
+        await sdk.flush();
       }
     }
   }
@@ -513,6 +535,103 @@ async function opDeleteLifecycle(): Promise<void> {
     if (r.ok && r.status === 200) {
       deletedIds.add(id);
       sdk.reachable("del_entry_cleared");
+    }
+  }
+}
+
+async function opDelayedSend(workerId: number): Promise<void> {
+  const seq = nextDelaySeq++;
+  const txId = `dtx_${seq}_w${workerId}_${sdk.randomU32().toString(16)}`;
+  const to = `r_${(seq % 3) + 1}`;
+  const amount = sdk.randomInt(15) + 1;
+  const node = pickIngress();
+  const r = await req(
+    `${node}/Sender/sd_${workerId}/sendDelayed`,
+    "POST",
+    { txId, to, amount },
+    { "idempotency-key": `dik_${txId}` },
+    2000
+  );
+  if (r.ok && r.status === 200 && r.json && (r.json as { ok?: boolean }).ok) {
+    ackedDelayed.set(txId, { to });
+    sdk.reachable("delayed_send_acked");
+  }
+}
+
+async function opAwakeable(): Promise<void> {
+  const shouldCheck = resolvedAwakeables.size > 0 && sdk.randomInt(3) === 0;
+  if (shouldCheck) {
+    const keys = Array.from(resolvedAwakeables.keys());
+    const key = keys[sdk.randomInt(keys.length)];
+    const exp = resolvedAwakeables.get(key)!;
+    const node = pickIngress();
+    const g = await req(`${node}/AwakeableGate/${key}/getPending`, "POST", {}, undefined, 1800);
+    if (g.ok && g.status === 200 && g.json) {
+      const res = g.json as { resolved?: { preNonce?: string; val?: string; tag?: string } | null };
+      const ok =
+        res.resolved != null &&
+        res.resolved.val === exp.val &&
+        res.resolved.tag === exp.tag &&
+        res.resolved.preNonce === exp.preNonce;
+      sdk.always("restate_awakeable_durable", ok, `key=${key}_node=${node}`);
+      if (!ok) {
+        console.error(`DEFECT restate_awakeable_durable key=${key} got=${JSON.stringify(res)} exp=${JSON.stringify(exp)}`);
+        await sdk.flush();
+      }
+    }
+    return;
+  }
+
+  const seq = nextAwkSeq++;
+  const key = `awk_${seq}_${sdk.randomU32().toString(16)}`;
+  const tag = `atag_${seq}`;
+  const payloadVal = `pval_${seq}_${sdk.randomU32().toString(16)}`;
+  const node = pickIngress();
+  const start = await req(
+    `${node}/AwakeableGate/${key}/awaitSignal/send`,
+    "POST",
+    { tag },
+    { "idempotency-key": `aik_${key}` },
+    2000
+  );
+  if (!start.ok || (start.status !== 200 && start.status !== 202) || !start.json) return;
+  const invId = (start.json as { invocationId?: string }).invocationId;
+  if (!invId) return;
+
+  let awakeableId: string | null = null;
+  for (let i = 0; i < 12; i++) {
+    const p = await req(`${pickIngress()}/AwakeableGate/${key}/getPending`, "POST", {}, undefined, 1000);
+    if (p.ok && p.status === 200 && p.json) {
+      const pend = (p.json as { pendingAwakeable?: string | null }).pendingAwakeable;
+      if (pend) {
+        awakeableId = pend;
+        break;
+      }
+    }
+    await Bun.sleep(25);
+  }
+  if (!awakeableId) return;
+
+  const resv = await req(
+    `${pickIngress()}/restate/awakeables/${awakeableId}/resolve`,
+    "POST",
+    payloadVal,
+    undefined,
+    2000
+  );
+  if (!resv.ok || (resv.status !== 200 && resv.status !== 202 && resv.status !== 204)) return;
+
+  const att = await req(`${pickIngress()}/restate/invocation/${invId}/attach`, "GET", undefined, undefined, 2200);
+  if (att.ok && att.status === 200 && att.json) {
+    const out = att.json as { preNonce?: string; val?: string; tag?: string };
+    const exact = out.val === payloadVal && out.tag === tag && typeof out.preNonce === "string";
+    sdk.always("restate_awakeable_exact_resolution", exact, `key=${key}_val=${out.val}_exp=${payloadVal}`);
+    if (!exact) {
+      console.error(`DEFECT restate_awakeable_exact_resolution key=${key} got=${JSON.stringify(out)}`);
+      await sdk.flush();
+    } else {
+      resolvedAwakeables.set(key, { tag, val: payloadVal, preNonce: out.preNonce! });
+      sdk.reachable("awakeable_resolved");
     }
   }
 }
@@ -622,26 +741,49 @@ async function opVerify(): Promise<void> {
       }
     }
   }
+
+  // 6. Delayed send executes at most once
+  if (ackedDelayed.size > 0) {
+    const txIds = Array.from(ackedDelayed.keys());
+    const txId = txIds[sdk.randomInt(txIds.length)];
+    const exp = ackedDelayed.get(txId)!;
+    const g = await req(`${node}/Receiver/${exp.to}/inspectTx`, "POST", { txId }, undefined, 1800);
+    if (g.ok && g.status === 200 && g.json) {
+      const hits = Number((g.json as { hits?: number }).hits ?? 0);
+      const ok = hits <= 1;
+      sdk.always("restate_delayed_send_at_most_once", ok, `txId=${txId}_hits=${hits}_node=${node}`);
+      if (!ok) {
+        console.error(`DEFECT restate_delayed_send_at_most_once txId=${txId} hits=${hits}`);
+        await sdk.flush();
+      } else if (hits === 1) {
+        sdk.reachable("delayed_send_delivered");
+      }
+    }
+  }
 }
 
 async function workerLoop(workerId: number): Promise<void> {
   while (true) {
     const roll = sdk.randomInt(100);
-    if (roll < 20) {
+    if (roll < 16) {
       await opLedgerAppend(workerId);
-    } else if (roll < 35) {
+    } else if (roll < 30) {
       await opMonoStep(workerId);
-    } else if (roll < 48) {
+    } else if (roll < 42) {
       await opBankTransfer();
-    } else if (roll < 60) {
+    } else if (roll < 54) {
       await opCrossObjectRpc(workerId);
-    } else if (roll < 72) {
+    } else if (roll < 64) {
       await opIdempotency(workerId);
-    } else if (roll < 80) {
+    } else if (roll < 72) {
       await opWorkflow();
-    } else if (roll < 86) {
+    } else if (roll < 78) {
+      await opDelayedSend(workerId);
+    } else if (roll < 84) {
+      await opAwakeable();
+    } else if (roll < 89) {
       await opVoLockRace();
-    } else if (roll < 92) {
+    } else if (roll < 93) {
       await opDeleteLifecycle();
     } else {
       await opVerify();

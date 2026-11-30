@@ -120,6 +120,14 @@ const Sender = restate.object({
       ctx.set(`sent:${req.txId}`, { to: req.to, amount: req.amount, prep, hits: res.hits });
       return { ok: true, txId: req.txId, receiverHits: res.hits };
     },
+    sendDelayed: async (ctx, req) => {
+      const prep = await ctx.run("prep-delay", () => nextNonce("dtx"));
+      ctx
+        .objectSendClient({ name: "Receiver" }, req.to)
+        .credit({ txId: req.txId, amount: req.amount }, restate.rpc.sendOpts({ delay: 25 }));
+      ctx.set(`delayed:${req.txId}`, { to: req.to, amount: req.amount, prep });
+      return { ok: true, txId: req.txId, prep };
+    },
   },
 });
 
@@ -127,10 +135,32 @@ const IdempotentOps = restate.service({
   name: "IdempotentOps",
   handlers: {
     compute: async (ctx, req) => {
-      const execNonce = await ctx.run("gen-nonce", () => nextNonce("idem"));
+      const n1 = await ctx.run("step-1", () => nextNonce("idem1"));
       await ctx.sleep(15);
-      return { token: req.token, execNonce };
+      const n2 = await ctx.run("step-2", () => nextNonce("idem2"));
+      return { token: req.token, execNonce: `${n1}|${n2}` };
     },
+  },
+});
+
+const AwakeableGate = restate.object({
+  name: "AwakeableGate",
+  handlers: {
+    awaitSignal: async (ctx, req) => {
+      const { id, promise } = ctx.awakeable();
+      ctx.set("pendingAwakeable", id);
+      const preNonce = await ctx.run("pre-awk", () => nextNonce("awk"));
+      const val = await promise;
+      ctx.set("resolved", { preNonce, val, tag: req.tag });
+      ctx.clear("pendingAwakeable");
+      return { preNonce, val, tag: req.tag };
+    },
+    getPending: restate.handlers.object.shared(async (ctx) => {
+      return {
+        pendingAwakeable: (await ctx.get("pendingAwakeable")) ?? null,
+        resolved: (await ctx.get("resolved")) ?? null,
+      };
+    }),
   },
 });
 
@@ -156,7 +186,7 @@ const OrderWorkflow = restate.workflow({
 });
 
 const handler = restate.createEndpointHandler({
-  services: [Ledger, Bank, Receiver, Sender, IdempotentOps, OrderWorkflow],
+  services: [Ledger, Bank, Receiver, Sender, IdempotentOps, OrderWorkflow, AwakeableGate],
 });
 
 const server = http2.createServer(handler);
