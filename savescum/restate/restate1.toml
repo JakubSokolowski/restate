@@ -1,7 +1,7 @@
 cluster-name = "restate-hunt"
 node-name = "restate1"
 force-node-id = 1
-auto-provision = false
+auto-provision = true
 base-dir = "/restate-data"
 advertised-address = "http://restate1:5122"
 default-num-partitions = 2

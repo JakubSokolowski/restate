@@ -204,7 +204,6 @@ async function initBank(): Promise<void> {
 }
 
 await waitForPorts();
-await provisionCluster();
 await waitForAdminHealth();
 await registerWorker();
 await initBank();
