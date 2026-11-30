@@ -223,12 +223,7 @@ where
         };
 
         // Merge meta API router
-        let schema_gate = self.schema_gate;
-        let router = router.merge(rest_api::create_router(rest_state).layer(
-            axum::middleware::from_fn(move |request, next| {
-                require_schema(schema_gate.clone(), request, next)
-            }),
-        ));
+        let router = router.merge(rest_api::create_router(rest_state, self.schema_gate));
 
         let router = axum::Router::new()
             .merge(with_api_version_middleware(
@@ -278,26 +273,6 @@ where
             .await
             .map_err(Into::into)
     }
-}
-
-/// The admin API routes other than `/health` and `/version` read the node-local schema
-/// (deployments, services, subscriptions, `/query`), which is empty or stale until this node has
-/// caught up with the schema in the metadata store. They answer 503 until then.
-async fn require_schema(
-    schema_gate: SchemaGate,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    if schema_gate.is_caught_up() || matches!(request.uri().path(), "/health" | "/version") {
-        return next.run(request).await;
-    }
-    axum::response::IntoResponse::into_response((
-        StatusCode::SERVICE_UNAVAILABLE,
-        [(http::header::RETRY_AFTER, "1")],
-        axum::Json(serde_json::json!({
-            "message": "This node is still loading the schema from the metadata store"
-        })),
-    ))
 }
 
 fn unsupported_api_version(version: AdminApiVersion) -> axum::Router {
@@ -580,6 +555,7 @@ mod tests {
         assert_that!(env.metadata.schema_version(), eq(Version::MIN));
         assert_that!(get(address, "/health").await.0, eq(200));
         assert_that!(get(address, "/version").await.0, eq(200));
+        assert_that!(get(address, "/openapi").await.0, eq(200));
         assert_that!(get(address, "/deployments").await.0, eq(503));
         assert_that!(get(address, "/v3/deployments").await.0, eq(503));
 

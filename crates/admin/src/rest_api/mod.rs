@@ -32,6 +32,7 @@ use restate_core::network::TransportConnect;
 use restate_types::invocation::client::InvocationClient;
 use restate_types::schema::registry::{DiscoveryClient, MetadataService, TelemetryClient};
 
+use crate::schema_gate::SchemaGate;
 use crate::state::AdminServiceState;
 
 pub use version::{MAX_ADMIN_API_VERSION, MIN_ADMIN_API_VERSION};
@@ -74,6 +75,7 @@ struct AdminApiDoc;
 
 pub fn create_router<Metadata, Discovery, Telemetry, Invocations, Transport>(
     state: AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
+    schema_gate: SchemaGate,
 ) -> axum::Router<()>
 where
     Metadata: MetadataService + Send + Sync + Clone + 'static,
@@ -85,8 +87,6 @@ where
     let router = {
         #[allow(deprecated)]
         OpenApiRouter::with_openapi(AdminApiDoc::openapi())
-            .routes(routes!(health::health))
-            .routes(routes!(version::version))
             // Deployment endpoints
             .routes(routes!(deployments::list_deployments))
             .routes(routes!(deployments::create_deployment))
@@ -131,12 +131,11 @@ where
             .routes(routes!(query::query))
     };
 
-    let (router, api) = router.split_for_parts();
-
-    // The PUT route is deprecated and intentionally not documented in OpenAPI
-    // Only PATCH has #[utoipa::path], PUT is kept for backward compatibility only
-    axum::Router::new()
-        .merge(router)
+    // `route_layer` applies only to the routes added before it: everything above reads the node's
+    // schema, while health and version answer even before the schema has loaded.
+    let router = router
+        // The PUT route is deprecated and intentionally not documented in OpenAPI
+        // Only PATCH has #[utoipa::path], PUT is kept for backward compatibility only
         .route(
             "/deployments/{deployment}",
             axum::routing::put(deployments::update_deployment),
@@ -187,11 +186,41 @@ where
             "/internal/services/{service}/serdes/encode/{*serde_name}",
             axum::routing::post(serdes::encode),
         )
+        .route_layer(axum::middleware::from_fn(move |request, next| {
+            require_schema(schema_gate.clone(), request, next)
+        }))
+        .routes(routes!(health::health))
+        .routes(routes!(version::version));
+
+    let (router, api) = router.split_for_parts();
+
+    axum::Router::new()
+        .merge(router)
         .route(
             "/openapi",
             axum::routing::get(|| async move { axum::Json(api) }),
         )
         .with_state(state)
+}
+
+/// Answers 503 until the node's schema has caught up with the metadata store: until then, routes
+/// that read it would answer from an empty or stale catalog.
+async fn require_schema(
+    schema_gate: SchemaGate,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if schema_gate.is_caught_up() {
+        return next.run(request).await;
+    }
+    axum::response::IntoResponse::into_response((
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        [(axum::http::header::RETRY_AFTER, "1")],
+        axum::Json(ErrorDescriptionResponse {
+            message: "This node is still loading the schema from the metadata store".to_owned(),
+            restate_code: None,
+        }),
+    ))
 }
 
 /// # Error description response
