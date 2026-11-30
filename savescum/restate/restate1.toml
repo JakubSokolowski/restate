@@ -1,0 +1,27 @@
+cluster-name = "restate-hunt"
+node-name = "restate1"
+force-node-id = 1
+auto-provision = false
+base-dir = "/restate-data"
+advertised-address = "http://restate1:5122"
+default-num-partitions = 2
+default-replication = 2
+default-thread-pool-size = 2
+rocksdb-total-memory-size = "256MB"
+log-filter = "warn,restate=info"
+log-disable-ansi-codes = true
+
+[gossip]
+gossip-suspect-interval = "1s"
+
+[metadata-client]
+type = "replicated"
+addresses = ["http://restate1:5122", "http://restate2:5122", "http://restate3:5122"]
+
+[metadata-server]
+raft-election-tick = 5
+raft-heartbeat-tick = 2
+
+[bifrost]
+default-provider = "replicated"
+record-cache-memory-size = "16MB"

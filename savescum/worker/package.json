@@ -1,0 +1,8 @@
+{
+  "name": "restate-savescum-worker",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "@restatedev/restate-sdk": "^1.18.0"
+  }
+}
