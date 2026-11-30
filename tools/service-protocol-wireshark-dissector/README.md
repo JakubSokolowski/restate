@@ -2,6 +2,11 @@
 
 This crate contains a dissector for the Service Protocol, which you can use in Wireshark to debug the Restate Service Protocol.
 
+It registers two Wireshark protocols:
+
+* `restate_service_protocol`: the durable execution protocol (`application/vnd.restate.invocation.v1` to `v8`).
+* `restate_explicit_recovery`: the explicit recovery protocol of session objects (`application/vnd.restate.invocation.explicitrecovery.v1`). Every message gets its own subtree with its type, direction and decoded payload, plus fields you can filter on, for example `restate_explicit_recovery.result_id == 7`, `restate_explicit_recovery.start.attempt > 1` or `restate_explicit_recovery.call.target == "Greeter/greet"`. Frames that can't be decoded are flagged as malformed.
+
 The dissector is composed by two components:
 
 * A lua module, built in Rust, that exposes the decoding functionality as standalone Lua module

@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 # Dependencies needed to decode packets
 restate-service-protocol-v4 = { workspace = true, features = ["message-codec"] }
+restate-service-protocol-explicit-recovery = { workspace = true }
 restate-types = { workspace = true }
 restate-util-time = { workspace = true }
 

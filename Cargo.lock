@@ -10386,6 +10386,7 @@ version = "1.8.2-dev"
 dependencies = [
  "bytes",
  "mlua",
+ "restate-service-protocol-explicit-recovery",
  "restate-service-protocol-v4",
  "restate-types",
  "restate-util-time",

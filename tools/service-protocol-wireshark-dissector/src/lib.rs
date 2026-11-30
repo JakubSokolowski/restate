@@ -17,6 +17,8 @@ use restate_util_time::DurationExt;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+mod explicit_recovery;
+
 #[derive(Debug, thiserror::Error)]
 #[error("unexpected lua value received")]
 pub struct UnexpectedLuaValue;
@@ -25,6 +27,13 @@ macro_rules! set_table_values {
     ($message_table:expr, $($name:expr => $val:expr),* $(,)?) => {
             $($message_table.set($name, $val)?;)*
     };
+}
+
+fn lua_bytes(buf_lua: Value) -> LuaResult<Bytes> {
+    match buf_lua {
+        Value::String(s) => Ok(Bytes::from(s.as_bytes().to_vec())),
+        _ => Err(LuaError::external(UnexpectedLuaValue)),
+    }
 }
 
 fn decode_packages(lua: &Lua, buf_lua: Value) -> LuaResult<Table> {
@@ -39,12 +48,7 @@ fn decode_packages(lua: &Lua, buf_lua: Value) -> LuaResult<Table> {
         NonZeroUsize::MAX,
     );
 
-    // Convert the buffer and push it to the decoder
-    let buf = match buf_lua {
-        Value::String(s) => Bytes::from(s.as_bytes().to_vec()),
-        _ => return Err(LuaError::external(UnexpectedLuaValue)),
-    };
-    dec.push(buf);
+    dec.push(lua_bytes(buf_lua)?);
 
     while let Some((header, message)) = dec.consume_next().map_err(LuaError::external)? {
         let message_table = lua.create_table()?;
@@ -91,5 +95,11 @@ fn format_message_type(msg_type: MessageType) -> String {
 fn restate_service_protocol_decoder(lua: &Lua) -> LuaResult<LuaTable> {
     let exports = lua.create_table()?;
     exports.set("decode_packages", lua.create_function(decode_packages)?)?;
+    exports.set(
+        "decode_explicit_recovery_packages",
+        lua.create_function(|lua, buf_lua: Value| {
+            explicit_recovery::decode_packages(lua, lua_bytes(buf_lua)?)
+        })?,
+    )?;
     Ok(exports)
 }
