@@ -66,6 +66,11 @@ impl SchemaGate {
         })
     }
 
+    /// Whether the node's schema has caught up, without waiting.
+    pub fn is_caught_up(&self) -> bool {
+        self.state.borrow().is_none()
+    }
+
     /// Returns `Ok` once the node's schema is at least as new as the one the metadata store held when
     /// the gate started, and immediately once the gate has opened. Returns `Err` if the caller is
     /// cancelled or the gate stops first: the schema has not caught up in either case.

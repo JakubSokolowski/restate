@@ -114,7 +114,7 @@ impl<T: TransportConnect> AdminRole<T> {
 
         let listeners = address_book.take_listeners::<AdminPort>();
         // One catch-up per node start: the admin API and cluster queries both read the
-        // node-local schema and both wait for it.
+        // node-local schema and both refuse to answer before it has caught up.
         let schema_gate = SchemaGate::spawn(metadata_writer.raw_metadata_store_client().clone())
             .map_err(|err| AdminRoleBuildError::SchemaGate(err.to_string()))?;
         let mut admin = AdminService::new(

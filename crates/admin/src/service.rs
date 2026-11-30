@@ -23,7 +23,7 @@ use tracing::{Span, debug, info, info_span};
 use restate_admin_rest_model::version::AdminApiVersion;
 use restate_core::network::misdirected_requests::MisdirectedRequestsLayer;
 use restate_core::network::{TransportConnect, net_util};
-use restate_core::{Metadata, MetadataWriter, TaskCenter, TaskKind};
+use restate_core::{MetadataWriter, TaskCenter, TaskKind};
 use restate_ingestion_client::IngestionClient;
 use restate_limiter::rule_book::RuleBookObserver;
 use restate_metadata_store::MetadataStoreClient;
@@ -223,7 +223,12 @@ where
         };
 
         // Merge meta API router
-        let router = router.merge(rest_api::create_router(rest_state));
+        let schema_gate = self.schema_gate;
+        let router = router.merge(rest_api::create_router(rest_state).layer(
+            axum::middleware::from_fn(move |request, next| {
+                require_schema(schema_gate.clone(), request, next)
+            }),
+        ));
 
         let router = axum::Router::new()
             .merge(with_api_version_middleware(
@@ -264,19 +269,7 @@ where
             .service(router.into_service());
         let service = hyper_util::service::TowerToHyperService::new(router);
 
-        // Reads of the node-local schema (deployments, services, `/query`) answer from an empty or
-        // stale catalog until this node has caught up with the schema in the metadata store.
-        if let Err(err) = self.schema_gate.wait_until_caught_up().await {
-            if restate_core::is_cancellation_requested() {
-                debug!(%err, "Shutting down before the admin API started");
-                return Ok(());
-            }
-            return Err(anyhow::Error::new(err).context("failed waiting for the schema"));
-        }
-        let schema_version = Metadata::current().schema_version();
-
         info!(
-            %schema_version,
             "Admin API starting on: {}",
             TaskCenter::with_current(|tc| opts.advertised_address(tc.address_book()))
         );
@@ -285,6 +278,26 @@ where
             .await
             .map_err(Into::into)
     }
+}
+
+/// The admin API routes other than `/health` and `/version` read the node-local schema
+/// (deployments, services, subscriptions, `/query`), which is empty or stale until this node has
+/// caught up with the schema in the metadata store. They answer 503 until then.
+async fn require_schema(
+    schema_gate: SchemaGate,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if schema_gate.is_caught_up() || matches!(request.uri().path(), "/health" | "/version") {
+        return next.run(request).await;
+    }
+    axum::response::IntoResponse::into_response((
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(http::header::RETRY_AFTER, "1")],
+        axum::Json(serde_json::json!({
+            "message": "This node is still loading the schema from the metadata store"
+        })),
+    ))
 }
 
 fn unsupported_api_version(version: AdminApiVersion) -> axum::Router {
@@ -322,7 +335,7 @@ mod tests {
 
     use restate_core::network::FailingConnector;
     use restate_core::partitions::PartitionRouting;
-    use restate_core::{TaskCenter, TaskId, TaskKind, TestCoreEnv};
+    use restate_core::{TaskCenter, TaskKind, TestCoreEnv};
     use restate_ingestion_client::SessionOptions;
     use restate_metadata_store::MetadataStoreClient;
     use restate_service_client::{AssumeRoleCacheMode, ServiceClient};
@@ -417,7 +430,7 @@ mod tests {
         env: &TestCoreEnv<FailingConnector>,
         listeners: Listeners<AdminPort>,
         schema_gate: SchemaGate,
-    ) -> TaskId {
+    ) {
         let config = Configuration::pinned();
         let retry_policy = RetryPolicy::exponential(Duration::from_millis(100), 2.0, Some(4), None);
         let service_client = ServiceClient::from_options(
@@ -451,7 +464,7 @@ mod tests {
             "admin-api",
             service.run(Live::from_value(AdminOptions::default())),
         )
-        .expect("the admin API starts")
+        .expect("the admin API starts");
     }
 
     fn greeter_service() -> endpoint_manifest::Service {
@@ -492,11 +505,11 @@ mod tests {
         (schema, deployment.id)
     }
 
-    /// Status and body of a GET, or `None` if no response arrives in time.
-    async fn get(address: SocketAddr, path: &str, timeout: Duration) -> Option<(u16, String)> {
+    /// Status and body of a GET.
+    async fn get(address: SocketAddr, path: &str) -> (u16, String) {
         let mut stream = TcpStream::connect(address)
             .await
-            .expect("the listener is bound before the admin API serves");
+            .expect("the admin listener is bound");
         stream
             .write_all(
                 format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -506,15 +519,21 @@ mod tests {
             .expect("the request is written");
 
         let mut response = Vec::new();
-        let read = tokio::time::timeout(timeout, stream.read_to_end(&mut response)).await;
-        if !matches!(read, Ok(Ok(_))) {
-            return None;
-        }
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .expect("the admin API answers")
+            .expect("the response is read");
 
         let response = String::from_utf8_lossy(&response);
-        let (head, body) = response.split_once("\r\n\r\n")?;
-        let status = head.split_whitespace().nth(1)?.parse().ok()?;
-        Some((status, body.to_owned()))
+        let (head, body) = response
+            .split_once("\r\n\r\n")
+            .expect("a complete response");
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|status| status.parse().ok())
+            .expect("a status line");
+        (status, body.to_owned())
     }
 
     async fn wait_for_gate(mut state: watch::Receiver<Option<Version>>, expected: Option<Version>) {
@@ -529,16 +548,9 @@ mod tests {
         }
     }
 
-    async fn cancel_admin_api(task: TaskId) {
-        let handle = TaskCenter::cancel_task(task).expect("the admin API runs");
-        tokio::time::timeout(Duration::from_secs(1), handle)
-            .await
-            .expect("the admin API stops promptly")
-            .expect("the admin API stops without panicking");
-    }
-
     #[restate_core::test]
-    async fn admin_api_serves_only_once_the_store_schema_is_loaded() -> anyhow::Result<()> {
+    async fn admin_api_answers_schema_reads_only_once_the_store_schema_is_loaded()
+    -> anyhow::Result<()> {
         let env = TestCoreEnv::create_with_single_node(1, 1).await;
         env.metadata_writer
             .update(Arc::new(Schema::initial()))
@@ -561,21 +573,15 @@ mod tests {
         let data_dir = restate_test_util::tempdir().expect("a temp dir");
         let (listeners, address) = bind_admin_listeners(data_dir.path()).await;
         let gate = SchemaGate::spawn(store.clone()).expect("the gate starts");
-        let task = spawn_admin_api(&env, listeners, gate.clone()).await;
+        spawn_admin_api(&env, listeners, gate.clone()).await;
 
-        // The gate is observably waiting for the store's version, which the node does not have,
-        // and the admin API task is observably blocked on it.
+        // While the node lags the store, routes that read the schema answer 503 and the rest answer.
         wait_for_gate(gate.watch(), Some(stored.version())).await;
-        gate.wait_for_waiters(1).await;
         assert_that!(env.metadata.schema_version(), eq(Version::MIN));
-        assert_that!(
-            get(address, "/health", Duration::from_millis(200)).await,
-            none()
-        );
-        assert_that!(
-            get(address, "/deployments", Duration::from_millis(100)).await,
-            none()
-        );
+        assert_that!(get(address, "/health").await.0, eq(200));
+        assert_that!(get(address, "/version").await.0, eq(200));
+        assert_that!(get(address, "/deployments").await.0, eq(503));
+        assert_that!(get(address, "/v3/deployments").await.0, eq(503));
 
         env.metadata_writer
             .update(Arc::new(stored.clone()))
@@ -583,9 +589,7 @@ mod tests {
             .expect("the node catches up");
         wait_for_gate(gate.watch(), None).await;
 
-        let (status, body) = get(address, "/deployments", Duration::from_secs(5))
-            .await
-            .expect("the admin API answers once the schema is loaded");
+        let (status, body) = get(address, "/deployments").await;
         assert_that!(status, eq(200));
         assert_that!(
             body,
@@ -596,8 +600,6 @@ mod tests {
             contains_substring("\"uri\":\"http://localhost:9080/\"")
         );
         assert_that!(body, contains_substring("greeter.Greeter"));
-
-        cancel_admin_api(task).await;
         Ok(())
     }
 }

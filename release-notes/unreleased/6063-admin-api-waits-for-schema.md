@@ -3,10 +3,13 @@
 ## Bug Fix / Behavioral Change
 
 ### What Changed
-A restarting node no longer answers admin API requests before it has loaded the current schema
-(the registered deployments and services). Until then, the admin API, including `/health`, accepts
-connections but does not answer them, and SQL queries through `restatectl sql` wait and then answer
-`Unavailable` if the node shuts down first.
+A restarting node no longer answers schema reads before it has loaded the current schema (the
+registered deployments and services). Until then:
+
+- Admin API routes other than `/health` and `/version` answer `503 Service Unavailable` with
+  `Retry-After: 1`.
+- SQL queries through `restatectl sql` wait for the schema, and answer `Unavailable` if the node
+  shuts down first.
 
 ### Why This Matters
 Before this change, a node answered for a short time after start-up (tens to hundreds of
@@ -16,10 +19,9 @@ Tools that act on these answers, such as a Kubernetes operator that removes depl
 longer sees, could remove deployments that were still in use.
 
 ### Impact on Users
-- A node's admin API becomes reachable a little later on start-up: once the node has read the
-  schema version from the metadata store and loaded that version.
-- If the metadata store is unreachable when a node starts, the admin API, and readiness probes
-  that use `/health`, stay unanswered until it is reachable again.
+- Clients that call the admin API right after a node starts can get a `503`. Retry it.
+- If the metadata store is unreachable when a node starts, the `503` lasts until it is reachable
+  again. `/health` keeps answering, so readiness probes do not change.
 - Nothing changes for nodes without the admin role.
 
 ### Related Issues
