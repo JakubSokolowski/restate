@@ -8,11 +8,11 @@ default-num-partitions = 2
 default-replication = 2
 default-thread-pool-size = 2
 rocksdb-total-memory-size = "256MB"
+rocksdb-low-priority-threads = 1
+rocksdb-high-priority-threads = 1
+gossip-suspect-interval = "1s"
 log-filter = "warn,restate=info"
 log-disable-ansi-codes = true
-
-[gossip]
-gossip-suspect-interval = "1s"
 
 [metadata-client]
 type = "replicated"
