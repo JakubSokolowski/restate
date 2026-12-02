@@ -9,6 +9,44 @@ function nextNonce(prefix) {
 }
 
 // 1. StateBox: ctx.clearAll() + multi-key batch writes + concurrent shared reads
+async function inspectBox(ctx) {
+  const keys = await ctx.stateKeys();
+  if (keys.length === 0) {
+    return { empty: true, epoch: 0, count: 0, intact: true, badKeys: [] };
+  }
+  const epoch = await ctx.get("epoch");
+  const count = await ctx.get("count");
+  const nonce = await ctx.get("nonce");
+  const badKeys = [];
+  const dataKeys = keys.filter((k) => k.startsWith("k_"));
+  if (typeof epoch !== "number" || typeof count !== "number" || typeof nonce !== "string") {
+    badKeys.push(`meta:${String(epoch)}:${String(count)}:${String(nonce)}`);
+  } else {
+    if (dataKeys.length !== count) {
+      badKeys.push(`len:${dataKeys.length}!=${count}`);
+    }
+    for (const k of dataKeys) {
+      const idx = k.slice(2);
+      const val = await ctx.get(k);
+      const exp = `${epoch}:${idx}:${nonce}`;
+      if (val !== exp) {
+        badKeys.push(`${k}=${String(val)}!=${exp}`);
+      }
+    }
+    const batch = await ctx.get("batch");
+    if (!batch || batch.epoch !== epoch || batch.count !== count || batch.nonce !== nonce) {
+      badKeys.push(`batch:${JSON.stringify(batch)}`);
+    }
+  }
+  return {
+    empty: false,
+    epoch: typeof epoch === "number" ? epoch : -1,
+    count: typeof count === "number" ? count : -1,
+    intact: badKeys.length === 0,
+    badKeys,
+  };
+}
+
 const StateBox = restate.object({
   name: "StateBox",
   handlers: {
@@ -26,39 +64,30 @@ const StateBox = restate.object({
       for (let i = 0; i < keyCount; i++) {
         ctx.set(`k_${i}`, `${epoch}:${i}:${nonce}`);
       }
+      ctx.set("batch", { epoch, count: keyCount, nonce });
       return { applied: true, epoch, keyCount, nonce };
     },
+    // Exclusive: holds the object's lock for the whole invocation, retries included, so no
+    // writeBatch can commit between its reads. This is where the multi-key check belongs.
+    verify: async (ctx) => inspectBox(ctx),
+    // Shared: runs concurrently with writeBatch. Restate journals each read, and a retried
+    // attempt replays earlier reads but takes later ones from a newer state snapshot, so
+    // several reads here are not one snapshot. Read the single batch value only.
     verifyShared: restate.handlers.object.shared(async (ctx) => {
-      const keys = await ctx.stateKeys();
-      if (keys.length === 0) {
+      const batch = await ctx.get("batch");
+      if (batch === null || batch === undefined) {
         return { empty: true, epoch: 0, count: 0, intact: true, badKeys: [] };
       }
-      const epoch = await ctx.get("epoch");
-      const count = await ctx.get("count");
-      const nonce = await ctx.get("nonce");
-      const badKeys = [];
-      const dataKeys = keys.filter((k) => k.startsWith("k_"));
-      if (typeof epoch !== "number" || typeof count !== "number" || typeof nonce !== "string") {
-        badKeys.push(`meta:${String(epoch)}:${String(count)}:${String(nonce)}`);
-      } else {
-        if (dataKeys.length !== count) {
-          badKeys.push(`len:${dataKeys.length}!=${count}`);
-        }
-        for (const k of dataKeys) {
-          const idx = k.slice(2);
-          const val = await ctx.get(k);
-          const exp = `${epoch}:${idx}:${nonce}`;
-          if (val !== exp) {
-            badKeys.push(`${k}=${String(val)}!=${exp}`);
-          }
-        }
-      }
+      const intact =
+        typeof batch.epoch === "number" &&
+        typeof batch.count === "number" &&
+        typeof batch.nonce === "string";
       return {
         empty: false,
-        epoch: typeof epoch === "number" ? epoch : -1,
-        count: typeof count === "number" ? count : -1,
-        intact: badKeys.length === 0,
-        badKeys,
+        epoch: intact ? batch.epoch : -1,
+        count: intact ? batch.count : -1,
+        intact,
+        badKeys: intact ? [] : [`batch:${JSON.stringify(batch)}`],
       };
     }),
   },
@@ -116,9 +145,11 @@ const Escrow = restate.object({
         return { ok: false, reason: "doubleRelease" };
       }
       if (rec.status === "confirmed") {
-        const cf = ((await ctx.get("conflict")) ?? 0) + 1;
-        ctx.set("conflict", cf);
-        return { ok: false, reason: "conflict" };
+        // A cancel can reach the saga after Escrow.confirm already committed but before the
+        // saga saw its reply; the saga then compensates a step that cannot be undone.
+        const late = ((await ctx.get("lateRelease")) ?? 0) + 1;
+        ctx.set("lateRelease", late);
+        return { ok: false, reason: "alreadyConfirmed" };
       }
       ctx.set(`tx:${txId}`, { status: "released", amount: rec.amount });
       const pending = ((await ctx.get("pending")) ?? 0) - rec.amount;
@@ -136,6 +167,7 @@ const Escrow = restate.object({
         doubleConfirm: (await ctx.get("doubleConfirm")) ?? 0,
         doubleRelease: (await ctx.get("doubleRelease")) ?? 0,
         conflict: (await ctx.get("conflict")) ?? 0,
+        lateRelease: (await ctx.get("lateRelease")) ?? 0,
       };
     }),
   },

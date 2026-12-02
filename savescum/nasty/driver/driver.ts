@@ -263,7 +263,7 @@ async function opStateBox(): Promise<void> {
   const acked = boxAckedEpoch.get(key) ?? 0;
   if (acked > 0) {
     const n3 = pickIngress();
-    const v = await req(`${n3}/StateBox/${key}/verifyShared`, "POST", {}, undefined, 1800);
+    const v = await req(`${n3}/StateBox/${key}/verify`, "POST", {}, undefined, 1800);
     if (v.ok && v.status === 200 && v.json) {
       const res = v.json as { empty?: boolean; epoch?: number; intact?: boolean; badKeys?: string[] };
       const intact = res.intact === true;
@@ -562,6 +562,7 @@ async function opVerify(): Promise<void> {
         doubleConfirm?: number;
         doubleRelease?: number;
         conflict?: number;
+        lateRelease?: number;
       };
       const conserved =
         a.reserved === (a.confirmed ?? 0) + (a.released ?? 0) + (a.pending ?? 0) &&
@@ -572,7 +573,7 @@ async function opVerify(): Promise<void> {
       sdk.always(
         "restate_escrow_conservation",
         conserved,
-        `id=${escrowId}_res=${a.reserved}_conf=${a.confirmed}_rel=${a.released}_pend=${a.pending}_dc=${a.doubleConfirm}_dr=${a.doubleRelease}_cf=${a.conflict}`
+        `id=${escrowId}_res=${a.reserved}_conf=${a.confirmed}_rel=${a.released}_pend=${a.pending}_dc=${a.doubleConfirm}_dr=${a.doubleRelease}_cf=${a.conflict}_late=${a.lateRelease}`
       );
       if (!conserved) {
         console.error(`DEFECT restate_escrow_conservation ${escrowId} audit=${JSON.stringify(a)}`);
@@ -581,6 +582,7 @@ async function opVerify(): Promise<void> {
         sdk.reachable("escrow_audit_ok");
         if ((a.released ?? 0) > 0) sdk.reachable("escrow_compensated_ok");
         if ((a.confirmed ?? 0) > 0) sdk.reachable("escrow_confirmed_ok");
+        if ((a.lateRelease ?? 0) > 0) sdk.reachable("escrow_late_release_after_confirm");
       }
     }
   }
