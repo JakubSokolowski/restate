@@ -169,9 +169,10 @@ try {
   }
 }
 
+const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
-console.log("nasty-driver: setup_complete sent, launching adversarial Restate workflow");
+console.log(`nasty-driver: setup_complete sent, launching adversarial Restate ${prepared.engine} workflow`);
 
 function pickIngress(): string {
   return sdk.randomChoice(INGRESS_NODES);
@@ -625,26 +626,90 @@ async function opVerify(): Promise<void> {
   }
 }
 
-async function workerLoop(workerId: number): Promise<void> {
+const WORKLOAD_FEATURES = [
+  "state_box",
+  "saga_adversary",
+  "race_workflow",
+  "scatter_gather",
+] as const;
+type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
+
+async function workerLoop(
+  workerId: number,
+  enabled: Record<WorkloadFeature, boolean>
+): Promise<void> {
   while (true) {
-    const roll = sdk.randomInt(100);
-    if (roll < 24) {
-      await opStateBox();
-    } else if (roll < 52) {
-      await opSagaAdversary(workerId);
-    } else if (roll < 74) {
-      await opRaceWorkflow();
-    } else if (roll < 90) {
-      await opScatterGather();
-    } else {
-      await opVerify();
-    }
+    const weighted: Array<readonly [number, () => Promise<void>]> = [];
+    if (enabled.state_box) weighted.push([24, () => opStateBox()]);
+    if (enabled.saga_adversary) weighted.push([28, () => opSagaAdversary(workerId)]);
+    if (enabled.race_workflow) weighted.push([22, () => opRaceWorkflow()]);
+    if (enabled.scatter_gather) weighted.push([16, () => opScatterGather()]);
+    weighted.push([10, () => opVerify()]);
+    const action = sdk.drawWeighted(weighted);
+    await action();
     await Bun.sleep(sdk.randomInt(10) + 4);
   }
 }
 
-const workers: Promise<void>[] = [];
-for (let w = 1; w <= WORKER_COUNT; w++) {
-  workers.push(workerLoop(w));
+if (prepared.engine === "legacy") {
+  sdk.explore("workload_engine", "legacy");
+  const allOn = Object.fromEntries(
+    WORKLOAD_FEATURES.map((f) => [f, true])
+  ) as Record<WorkloadFeature, boolean>;
+  await Promise.all(
+    Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, allOn))
+  );
+} else if (prepared.engine === "swarm") {
+  sdk.explore("workload_engine", "swarm");
+  const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
+    minActive: 2,
+    allOnProbability: 0.15,
+  });
+  await Promise.all(
+    Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, features))
+  );
+} else {
+  await sdk.runWorkload({
+    prepared,
+    stepCount: 1000,
+    initialState: () => ({ step: 0 }),
+    rules: {
+      state_box: {
+        weight: 2,
+        apply: async (_ctx, s) => {
+          await opStateBox();
+          s.step += 1;
+        },
+      },
+      saga_adversary: {
+        weight: 3,
+        apply: async (ctx, s) => {
+          await opSagaAdversary(ctx.drawInt(1, WORKER_COUNT));
+          s.step += 1;
+        },
+      },
+      race_workflow: {
+        weight: 2,
+        apply: async (_ctx, s) => {
+          await opRaceWorkflow();
+          s.step += 1;
+        },
+      },
+      scatter_gather: {
+        weight: 2,
+        apply: async (_ctx, s) => {
+          await opScatterGather();
+          s.step += 1;
+        },
+      },
+    },
+    invariants: {
+      verify: {
+        pauseFaults: true,
+        check: async () => {
+          await opVerify();
+        },
+      },
+    },
+  });
 }
-await Promise.all(workers);

@@ -227,9 +227,10 @@ try {
     await Bun.sleep(1000);
   }
 }
+const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
-console.log("driver: setup_complete sent, starting Restate durable execution workload");
+console.log(`driver: setup_complete sent, starting Restate durable execution ${prepared.engine} workload`);
 
 function pickIngress(): string {
   return sdk.randomChoice(INGRESS_NODES);
@@ -762,38 +763,144 @@ async function opVerify(): Promise<void> {
   }
 }
 
-async function workerLoop(workerId: number): Promise<void> {
+const WORKLOAD_FEATURES = [
+  "ledger_append",
+  "mono_step",
+  "bank_transfer",
+  "cross_object_rpc",
+  "idempotency",
+  "workflow",
+  "delayed_send",
+  "awakeable",
+  "vo_lock_race",
+  "delete_lifecycle",
+] as const;
+type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
+
+async function workerLoop(
+  workerId: number,
+  enabled: Record<WorkloadFeature, boolean>
+): Promise<void> {
   while (true) {
-    const roll = sdk.randomInt(100);
-    if (roll < 16) {
-      await opLedgerAppend(workerId);
-    } else if (roll < 30) {
-      await opMonoStep(workerId);
-    } else if (roll < 42) {
-      await opBankTransfer();
-    } else if (roll < 54) {
-      await opCrossObjectRpc(workerId);
-    } else if (roll < 64) {
-      await opIdempotency(workerId);
-    } else if (roll < 72) {
-      await opWorkflow();
-    } else if (roll < 78) {
-      await opDelayedSend(workerId);
-    } else if (roll < 84) {
-      await opAwakeable();
-    } else if (roll < 89) {
-      await opVoLockRace();
-    } else if (roll < 93) {
-      await opDeleteLifecycle();
-    } else {
-      await opVerify();
-    }
+    const weighted: Array<readonly [number, () => Promise<void>]> = [];
+    if (enabled.ledger_append) weighted.push([16, () => opLedgerAppend(workerId)]);
+    if (enabled.mono_step) weighted.push([14, () => opMonoStep(workerId)]);
+    if (enabled.bank_transfer) weighted.push([12, () => opBankTransfer()]);
+    if (enabled.cross_object_rpc) weighted.push([12, () => opCrossObjectRpc(workerId)]);
+    if (enabled.idempotency) weighted.push([10, () => opIdempotency(workerId)]);
+    if (enabled.workflow) weighted.push([8, () => opWorkflow()]);
+    if (enabled.delayed_send) weighted.push([6, () => opDelayedSend(workerId)]);
+    if (enabled.awakeable) weighted.push([6, () => opAwakeable()]);
+    if (enabled.vo_lock_race) weighted.push([5, () => opVoLockRace()]);
+    if (enabled.delete_lifecycle) weighted.push([4, () => opDeleteLifecycle()]);
+    weighted.push([7, () => opVerify()]);
+    const action = sdk.drawWeighted(weighted);
+    await action();
     await Bun.sleep(sdk.randomInt(12) + 4);
   }
 }
 
-const workers: Promise<void>[] = [];
-for (let w = 1; w <= WORKER_COUNT; w++) {
-  workers.push(workerLoop(w));
+if (prepared.engine === "legacy") {
+  sdk.explore("workload_engine", "legacy");
+  const allOn = Object.fromEntries(
+    WORKLOAD_FEATURES.map((f) => [f, true])
+  ) as Record<WorkloadFeature, boolean>;
+  await Promise.all(
+    Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, allOn))
+  );
+} else if (prepared.engine === "swarm") {
+  sdk.explore("workload_engine", "swarm");
+  const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
+    minActive: 2,
+    allOnProbability: 0.15,
+  });
+  await Promise.all(
+    Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, features))
+  );
+} else {
+  await sdk.runWorkload({
+    prepared,
+    stepCount: 1000,
+    initialState: () => ({ step: 0 }),
+    rules: {
+      ledger_append: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          await opLedgerAppend(ctx.drawInt(1, WORKER_COUNT));
+          s.step += 1;
+        },
+      },
+      mono_step: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          await opMonoStep(ctx.drawInt(1, WORKER_COUNT));
+          s.step += 1;
+        },
+      },
+      bank_transfer: {
+        weight: 2,
+        apply: async (_ctx, s) => {
+          await opBankTransfer();
+          s.step += 1;
+        },
+      },
+      cross_object_rpc: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          await opCrossObjectRpc(ctx.drawInt(1, WORKER_COUNT));
+          s.step += 1;
+        },
+      },
+      idempotency: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          await opIdempotency(ctx.drawInt(1, WORKER_COUNT));
+          s.step += 1;
+        },
+      },
+      workflow: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opWorkflow();
+          s.step += 1;
+        },
+      },
+      delayed_send: {
+        weight: 1,
+        apply: async (ctx, s) => {
+          await opDelayedSend(ctx.drawInt(1, WORKER_COUNT));
+          s.step += 1;
+        },
+      },
+      awakeable: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opAwakeable();
+          s.step += 1;
+        },
+      },
+      vo_lock_race: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opVoLockRace();
+          s.step += 1;
+        },
+      },
+      delete_lifecycle: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opDeleteLifecycle();
+          s.step += 1;
+        },
+      },
+    },
+    invariants: {
+      verify: {
+        pauseFaults: true,
+        check: async () => {
+          await opVerify();
+        },
+      },
+    },
+  });
 }
-await Promise.all(workers);
