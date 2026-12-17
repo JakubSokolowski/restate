@@ -158,7 +158,10 @@ const Escrow = restate.object({
       ctx.set("released", released);
       return { ok: true, released, pending };
     },
-    audit: restate.handlers.object.shared(async (ctx) => {
+    // Exclusive: holds the object's lock across retries so no reserve/confirm/release can
+    // commit between these reads; a shared handler replays earlier journaled reads and takes
+    // later ones from a newer snapshot.
+    audit: async (ctx) => {
       return {
         reserved: (await ctx.get("reserved")) ?? 0,
         confirmed: (await ctx.get("confirmed")) ?? 0,
@@ -169,7 +172,7 @@ const Escrow = restate.object({
         conflict: (await ctx.get("conflict")) ?? 0,
         lateRelease: (await ctx.get("lateRelease")) ?? 0,
       };
-    }),
+    },
   },
 });
 
