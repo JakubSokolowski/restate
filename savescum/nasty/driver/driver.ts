@@ -1,5 +1,5 @@
 import * as net from "node:net";
-import * as sdk from "./savescum.ts";
+import * as sdk from "@jakubsokolowski/savescum";
 
 const INGRESS_NODES = (
   process.env.RESTATE_INGRESS_NODES ??
